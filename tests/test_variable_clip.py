@@ -13,7 +13,8 @@ from research_pipeline.artifacts import layout, verify_done, write_json
 from research_pipeline.cli import execute, work
 from research_pipeline.config import DEFAULTS
 from research_pipeline.ssl_data import build_ssl_manifest
-from research_pipeline.variable_clip import VariableTask, real_window
+from research_pipeline.echo import IdentifiedDataset
+from research_pipeline.variable_clip import VariableExperiment, VariableTask, real_window
 from tools.run_variable_clip import AR_SSL400, build_plan, build_policy_plan, read
 from utils.final_temporal_data import build_manifest
 from utils.final_temporal_execution import encode_window
@@ -178,6 +179,22 @@ def test_default_plan_is_m_only_and_keeps_ft_patience():
         assert (spec['partition'],spec['eval_partition'],spec['compare_variable'])==('random',16,True)
         assert spec['training']['patience']==10
     assert AR_SSL400=='b2a06c2f7f8f61b58089053906aebecb4525c1f71309969c2fe3ce85cacfcecb'
+
+
+def test_autotune_stress_accepts_raw_calibration_windows(model):
+    sample = dict(video=torch.rand(17,3,16,16),record_index=0,target_index=-1,prefix_frames=0)
+    raw = SimpleNamespace(epoch=SimpleNamespace(value=0),calibration_samples=lambda batch:[sample]*batch)
+    labeled = IdentifiedDataset(raw,'train')
+    exp = VariableExperiment(model,labeled,labeled,'mae',{},True,False)
+    exp.phase, exp.mode, exp.cap, exp.seed = 'learner','random',32,42
+    batch = exp.calibration_samples(2)
+    assert [s['sample_id'] for s in batch]==['calibration:0','calibration:1']
+    assert 'sample_id' not in sample
+    exp.train_mode()
+    loss = exp.stress_loss(batch)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert model.patch_embed.proj.weight.grad.abs().sum() > 0
 
 
 def test_synthetic_file_smoke_exercises_pipeline_without_test_labels(tmp_path, monkeypatch):

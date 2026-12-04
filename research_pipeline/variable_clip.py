@@ -113,6 +113,11 @@ class VariableExperiment(CalibratedExperiment):
     def _training_epoch(self):
         return int(self.train.dataset.epoch.value)
 
+    def calibration_samples(self, batch_size):
+        # Dataset-specific stress windows bypass IdentifiedDataset.__getitem__.
+        return [dict(sample, sample_id=f'calibration:{index}')
+                for index, sample in enumerate(super().calibration_samples(batch_size))]
+
     def _mae_results(self, samples, training, force_partition=None):
         device = next(self.model.parameters()).device
         videos = [real_window(s, device, self.model.in_chans)[0] for s in samples]
