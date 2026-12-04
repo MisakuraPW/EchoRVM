@@ -48,6 +48,8 @@ def main():
     stages = tuple(args.stages)
     # Lock both selected models before opening any TEST labels.
     locked = {s: locked_checkpoint(args.root, args.tag, s) for s in stages}
+    if args.split == 'test' and any(v[1].get('smoke') or v[1].get('synthetic') for v in locked.values()):
+        raise ValueError('Smoke/synthetic checkpoints cannot open formal TEST labels')
     output = args.root / 'result' / (args.tag + '_' + args.split)
     with run_lock(output):
         binding = {s: dict(checkpoint=str(v[2]), sha256=file_hash(v[2]),
@@ -127,8 +129,24 @@ def main():
                 write_json(dest / 'coverage_strata.json', stratify(observations, exp.task,
                            fields=('coverage_kind', 'left_padding_frames')))
                 csv_rows(dest / 'patients.csv', patients)
-                mark_done(dest, ['summary.json', 'protocol.json', 'patients.json', 'observations.json',
-                                 'strata.json', 'coverage_strata.json'])
+                files = ['summary.json', 'protocol.json', 'patients.json', 'observations.json',
+                         'strata.json', 'coverage_strata.json']
+                supplementary = getattr(adapter, 'supplemental_evaluation_dataset', None)
+                extra = supplementary(cfg, manifest, split, exp.task, test) if supplementary else None
+                if extra is not None:
+                    if {r['patient'] for r in extra.records} != test_ids:
+                        raise ValueError('Supplementary evaluation changed the locked patient cohort')
+                    exp.val = IdentifiedDataset(extra, split+'_multiwindow')
+                    extra_start = time.perf_counter()
+                    with StageDisplay(dest, stage + '/' + label + '/five_windows'):
+                        _, m, p, obs = evaluate(exp,cfg,runtime,beat)
+                    write_json(dest/'multiwindow.json',dict(metrics=m,patients=p,observations=obs,
+                               seconds=time.perf_counter()-extra_start,
+                               policy='up to five distinct uniformly spaced W64 starts; aggregate per patient'))
+                    summary['multiwindow_metrics'] = m
+                    write_json(dest/'summary.json',summary)
+                    files.append('multiwindow.json')
+                mark_done(dest, files)
                 beat(force=True, phase='done')
                 results.append(summary)
                 del exp, payload

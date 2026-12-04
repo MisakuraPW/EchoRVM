@@ -186,7 +186,7 @@ def probe(request):
     stress = exp.calibration_samples(selection['micro_batch'])
     optimizer.zero_grad(set_to_none=True)
     with amp_context(cfg, device):
-        stress_loss = exp.loss(stress)
+        stress_loss = getattr(exp, 'stress_loss', exp.loss)(stress)
     scaler.scale(stress_loss).backward()
     if not update_step(exp.model, optimizer, scaler, cfg['training']['clip_norm']):
         raise FloatingPointError('AMP failed the maximum-context stress update')

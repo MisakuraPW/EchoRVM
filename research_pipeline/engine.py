@@ -210,6 +210,8 @@ def run_training(cfg, source):
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule)
     scaler = make_scaler(cfg, device)
+    if not resumed and hasattr(exp, 'initialize_optimizer'):
+        exp.initialize_optimizer(optimizer)
     progress = dict(epoch=0, global_step=0, best=None, best_epoch=None, best_file=None,
                     bad_checks=0, history=[], stopped=False, active_names=[])
     if resumed:
@@ -218,6 +220,8 @@ def run_training(cfg, source):
         scheduler.load_state_dict(resumed['scheduler'])
         scaler.load_state_dict(resumed['scaler'])
         progress = resumed['progress']
+        if hasattr(exp, 'restore_training_state'):
+            exp.restore_training_state(resumed['adapter_state'])
         set_rng_state(resumed['rng'])
         if progress['best_file'] and not (checkpoints / progress['best_file']).is_file():
             raise ValueError('Resume refers to a missing best checkpoint')
@@ -241,7 +245,8 @@ def run_training(cfg, source):
     def save_last():
         atomic_torch_save(dict(version=1, identity=identity_sha, model=exp.model.state_dict(),
                                optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(), scaler=scaler.state_dict(),
-                               rng=get_rng_state(), progress=copy.deepcopy(progress), selection=selection),
+                               rng=get_rng_state(), progress=copy.deepcopy(progress), selection=selection,
+                               **({'adapter_state': exp.training_state()} if hasattr(exp, 'training_state') else {})),
                           last_path, min_free_gb=cfg['runtime']['min_free_gb'])
 
     budget_pins_path = output / 'budget_snapshots.json'
@@ -268,14 +273,16 @@ def run_training(cfg, source):
         (output / 'PAUSED.json').unlink(missing_ok=True)
         while progress['epoch'] < run_until and not progress['stopped']:
             epoch = progress['epoch']
+            data_epoch = epoch + getattr(exp, 'epoch_offset', 0)
             if hasattr(exp.train, 'set_epoch'):
-                exp.train.set_epoch(epoch)
+                exp.train.set_epoch(data_epoch)
             if training_loader is None:
-                training_loader = loader(exp.train, cfg, selection, epoch)
+                training_loader = loader(exp.train, cfg, selection, data_epoch)
                 validation_loader = loader(exp.val, cfg, selection, training=False)
             else:
-                training_loader.batch_sampler.epoch = epoch
-                training_loader.generator.manual_seed(train['seed']+epoch)
+                training_loader.batch_sampler.epoch = data_epoch
+                training_loader.generator.manual_seed(train['seed']+data_epoch)
+            epoch_details = exp.before_epoch(epoch, cfg, selection, beat) if hasattr(exp, 'before_epoch') else {}
             exp.train_mode()
             if device.type == 'cuda':
                 torch.cuda.reset_peak_memory_stats(device)
@@ -348,9 +355,11 @@ def run_training(cfg, source):
             row = dict(epoch=epoch+1, train_loss=loss_sum/seen, train_seconds=train_seconds,
                        samples_per_second=seen/train_seconds, data_wait_seconds=wait_sum,
                        lr=optimizer.param_groups[0]['lr'], successful_updates=progress['global_step'])
-            row.update(visited_windows=seen, observed_frames=sampled_frames, observed_clips=sampled_clips,
+            row.update(visited_windows=seen, observed_frames=sampled_frames,
+                       observed_clips=round(monitor_sum.get('clips_per_window', sampled_clips)),
                        frames_per_second=sampled_frames/train_seconds, window_sequence_sha256=window_digest.hexdigest(),
                        prefix_histogram_json=json.dumps(prefix_histogram, sort_keys=True))
+            row.update(epoch_details)
             if device.type == 'cuda':
                 row.update(train_peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
                            train_peak_reserved_bytes=torch.cuda.max_memory_reserved(device))
@@ -364,11 +373,12 @@ def run_training(cfg, source):
                            **{f'val_{k}': v for k, v in metrics.items() if isinstance(v, (int, float))})
                 score = (val_loss if train.get('monitor') == 'val_loss' else
                          metrics['mae_pp'] if exp.task == 'ef' else -metrics['dice_mean'] if exp.task == 'seg' else val_loss)
-                improved = exp.task != 'mae' and (progress['best'] is None or score < progress['best']-train['min_delta'])
+                eligible = epoch+1 >= train.get('select_from_epoch', 1)
+                improved = exp.task != 'mae' and eligible and (progress['best'] is None or score < progress['best']-train['min_delta'])
                 if improved:
                     progress.update(best=score, best_epoch=epoch+1, best_file=f'best_epoch_{epoch+1:04d}.pt', bad_checks=0)
                     atomic_torch_save(weights(epoch+1), checkpoints / progress['best_file'], min_free_gb=cfg['runtime']['min_free_gb'])
-                elif exp.task != 'mae':
+                elif exp.task != 'mae' and eligible:
                     progress['bad_checks'] += 1
                 if (exp.task != 'mae' and train['patience'] is not None
                         and progress['bad_checks'] >= train['patience']
