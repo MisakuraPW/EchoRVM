@@ -14,7 +14,7 @@ from research_pipeline.cli import execute, work
 from research_pipeline.config import DEFAULTS
 from research_pipeline.ssl_data import build_ssl_manifest
 from research_pipeline.variable_clip import VariableTask, real_window
-from tools.run_variable_clip import build_plan, read
+from tools.run_variable_clip import AR_SSL400, build_plan, build_policy_plan, read
 from utils.final_temporal_data import build_manifest
 from utils.final_temporal_execution import encode_window
 
@@ -166,17 +166,18 @@ def config(kind, data=None):
                 model=dict(overrides={}))
 
 
-def test_plan_fixed_matched_budget_and_isolated_validation():
+def test_default_plan_is_m_only_and_keeps_ft_patience():
     cfg = build_plan(config('mae'),{k:config(k) for k in ('ef','seg')},'/native.pt',root='/out',tag='test')
     stages = {s['id']:s for s in cfg['stages']}
-    assert len(stages)==14
-    assert stages['F_ssl']['training']==stages['M_ssl']['training']
+    assert list(stages)==['M_ssl','M_ef','M_seg']
     assert stages['M_ssl']['training']['epochs']==40
-    assert stages['A_ef']['source']=='@M_ef/final'
-    assert stages['J_ef']['source']=='@A_ef/final'
-    assert stages['J_ef']['learner_parent']==stages['Mplus_ef']['learner_parent']=='M_ef'
-    assert stages['J_ef']['epoch_offset']==stages['Fplus_ef']['epoch_offset']==100
-    assert all(stages[f'{a}_ef']['training']['epochs']==20 for a in ('J','Fplus','Mplus'))
+    assert stages['M_ssl']['training']['patience'] is None
+    for task in ('ef','seg'):
+        spec = stages[f'M_{task}']
+        assert spec['source']=='@M_ssl/final'
+        assert (spec['partition'],spec['eval_partition'],spec['compare_variable'])==('random',16,True)
+        assert spec['training']['patience']==10
+    assert AR_SSL400=='b2a06c2f7f8f61b58089053906aebecb4525c1f71309969c2fe3ce85cacfcecb'
 
 
 def test_synthetic_file_smoke_exercises_pipeline_without_test_labels(tmp_path, monkeypatch):
@@ -207,24 +208,86 @@ def test_synthetic_file_smoke_exercises_pipeline_without_test_labels(tmp_path, m
     execute(cfg)
     out = layout(cfg)['result']
     assert all(verify_done(out/stage['id']) for stage in cfg['stages'])
+    assert not (out/'A_ef').exists()
     assert not out.with_name(out.name+'_test').exists()
-    assert read(out/'J_seg'/'summary.json')['selected_epoch']==1
-    actor = torch.load(layout(cfg,'A_ef')['ckpt']/'last.pt',weights_only=False)
-    final = torch.load(layout(cfg,'J_ef')['ckpt']/'last.pt',weights_only=False)
+    # Opt-in policy can continue from a durable, early-stopped M state.
+    m_last = layout(cfg,'M_ef')['ckpt']/'last.pt'
+    stopped = torch.load(m_last,weights_only=False)
+    stopped['progress']['stopped'] = True
+    torch.save(stopped,m_last)
+    policy = build_policy_plan(cfg)
+    assert [s['id'] for s in policy['stages']]==['A_ef','J_ef','A_seg','J_seg']
+    execute(policy)
+    policy_out = layout(policy)['result']
+    assert read(policy_out/'J_seg'/'summary.json')['selected_epoch']==1
+    actor = torch.load(layout(policy,'A_ef')['ckpt']/'last.pt',weights_only=False)
+    final = torch.load(layout(policy,'J_ef')['ckpt']/'last.pt',weights_only=False)
     assert actor['progress']['global_step']==1
     assert final['adapter_state']['actor_steps']==2
     assert final['adapter_state']['prior_learner_steps']==1
     learner = torch.load(layout(cfg,'M_ef')['ckpt']/'final.pt',weights_only=False)['model']
     for key,value in learner.items():
         torch.testing.assert_close(value,actor['model'][key],atol=0,rtol=0)
-    from research_pipeline.variable_clip_eval import audits
-    audits(cfg,out/'variable_clip_control')
-    assert verify_done(out/'variable_clip_control'/'J_seg')
     from tools import evaluate_patch8_test
-    monkeypatch.setattr('sys.argv',['evaluate_patch8_test','--root',str(tmp_path/'out'),
-                                   '--tag','fixture_smoke','--stages','J_ef'])
+    args = ['evaluate_patch8_test','--root',str(tmp_path/'out'),'--data-root',str(tmp_path),
+            '--tag','fixture_smoke','--stages','M_ef','M_seg']
+    monkeypatch.setattr('sys.argv',args+['--split','val_full'])
+    evaluate_patch8_test.main()
+    monkeypatch.setattr('sys.argv',args+['--split','val_full','--partition-variant','random'])
+    evaluate_patch8_test.main()
+    val_dir = out.with_name(out.name+'_val_full')
+    from research_pipeline.variable_clip_eval import frame_coverage
+    for arm in ('M_ef','M_seg'):
+        a, b = val_dir/arm, val_dir/'partition_random'/arm
+        assert verify_done(a) and verify_done(b)
+        assert read(a/'summary.json')['checkpoint_sha256']==read(b/'summary.json')['checkpoint_sha256']
+        assert frame_coverage(read(a/'observations.json'))==frame_coverage(read(b/'observations.json'))
+    assert (val_dir/'partition_random'/'M_ef'/'multiwindow.json').exists()
+    monkeypatch.setattr('sys.argv',args+['--partition-variant','random'])
     def no_test(*args,**kwargs):
         pytest.fail('A smoke checkpoint attempted to open TEST')
     monkeypatch.setattr('utils.final_temporal_data.build_manifest',no_test)
     with pytest.raises(ValueError,match='cannot open formal TEST'):
         evaluate_patch8_test.main()
+
+
+def test_m_report_reuses_baseline_without_f_or_old_task_weights(tmp_path, monkeypatch):
+    from research_pipeline import variable_clip_eval as evaluation
+    from research_pipeline.artifacts import mark_done
+
+    cfg = build_plan(config('mae'),{k:config(k) for k in ('ef','seg')},'/native.pt',root=tmp_path,tag='M')
+    root = layout(cfg)['result']
+    control = root/'variable_clip_control'
+    lock = dict(checkpoints={f'M_{k}':dict(epoch=3,sha256=k) for k in ('ef','seg')})
+    write_json(control/'inference_lock.json',lock)
+    for task in ('ef','seg'):
+        rows = [dict(sample_id='one',patient='p',source_frame_ids=[8,9],target=25.,source_frame='9',
+                     target_position=1,target_pixels=100)]
+        patients = [dict(patient='p',absolute_error=1.,dice=.9)]
+        metrics = dict(mae_pp=1.,rmse_pp=1.,bias_pp=1.,dice_mean=.9,dice_global_mean=.9)
+        write_json(root/f'M_{task}'/'summary.json',dict(epoch=13))
+        for split in ('val_full','test'):
+            parent = root.with_name(root.name+'_'+split)
+            for mode, path in ((parent,[2]),(parent/'partition_random',[1,1])):
+                d = mode/f'M_{task}'
+                r = [dict(rows[0],partition_lengths=path)]
+                write_json(d/'summary.json',dict(selected_epoch=3,checkpoint_sha256=task,metrics=metrics))
+                write_json(d/'patients.json',patients)
+                write_json(d/'observations.json',r)
+                files = ['summary.json','patients.json','observations.json']
+                if task=='ef':
+                    write_json(d/'multiwindow.json',dict(metrics=metrics,patients=patients,observations=r))
+                    files += ['multiwindow.json']
+                mark_done(d,files)
+    def archive(split,task,*unused):
+        if task=='seg':
+            return None
+        old = dict(metrics=dict(mae_pp=2.,rmse_pp=2.,bias_pp=2.),evidence='archive',keys=[('p',8,25.)])
+        return dict(single=old,five=old)
+    monkeypatch.setattr(evaluation,'historical_result',archive)
+    evaluation.matched_summary(cfg,control,{k:dict(checkpoint_sha256=k) for k in ('ef','seg')},tmp_path,tmp_path,'AR')
+    result = read(control/'comparison.json')['test']
+    ef = result['M_ef']['endpoints']['five']
+    assert ef['AR400']['matched_population'] and ef['variable_path_change_rate']==1
+    assert ef['descriptive_minus_AR400']['variable_q']['mae_pp']==-1
+    assert result['M_seg']['endpoints']['single']['AR400']['status']=='archived observation files unavailable'

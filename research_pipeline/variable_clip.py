@@ -228,13 +228,14 @@ class VariableExperiment(CalibratedExperiment):
         if not self.learner_state_path:
             return
         state = torch.load(self.learner_state_path, map_location='cpu', weights_only=False)
-        if state['progress']['epoch'] != self.epoch_offset or state['progress']['stopped']:
-            raise ValueError('Learner continuation must start from the common completed training epoch')
+        if state['progress']['epoch'] != self.epoch_offset or (
+                self.learner_protocol and state['identity'] != self.learner_protocol):
+            raise ValueError('Learner continuation must start from its sealed completed training epoch')
         params = [p for group in optimizer.param_groups for p in group['params']]
         source_groups = state['optimizer']['param_groups']
         if len(source_groups) != 1 or len(source_groups[0]['params']) != len(params):
             raise ValueError('Learner optimizer parameter mapping changed')
-        # Keep the newly declared common LR schedule; inherit AdamW moments and step counters.
+        # Keep the newly declared LR schedule; inherit AdamW moments and step counters.
         current = optimizer.state_dict()
         group = current['param_groups'][0]['params']
         if group != source_groups[0]['params']:
@@ -382,7 +383,7 @@ def build(cfg, stage, source, device):
     exp.warm_actor_epochs, exp.actor_batch = stage.get('warm_actor_epochs',2), stage.get('actor_batch',16)
     exp.rms_sq, exp.entropy_weight, exp.pending_advantages = None, .01, []
     exp.actor_steps, exp.actor_seconds, exp.actor_calibrated, exp.prior_learner_steps = 0, 0., False, 0
-    exp.actor_optimizer, exp.learner_state_path = None, None
+    exp.actor_optimizer, exp.learner_state_path, exp.learner_protocol = None, None, None
     if kind != 'mae' and phase in {'actor','joint'}:
         payload = torch.load(source, map_location='cpu', weights_only=False)
         missing, unexpected = task_model.load_state_dict(payload['model'], strict=False)
@@ -408,7 +409,12 @@ def build(cfg, stage, source, device):
     if phase in {'joint','continue'}:
         if phase == 'continue':
             task_model.load_state_dict(torch.load(source,map_location='cpu',weights_only=False)['model'],strict=True)
-        path = Path(cfg['run']['root'])/'ckpt'/cfg['run']['tag']/stage['learner_parent']/'last.pt'
+        path = (Path(stage['learner_state']) if 'learner_state' in stage else
+                Path(cfg['run']['root'])/'ckpt'/cfg['run']['tag']/stage['learner_parent']/'last.pt')
+        state_hash = file_hash(path)
+        if stage.get('learner_state_sha256',state_hash) != state_hash:
+            raise ValueError('The sealed M resume checkpoint has changed')
         exp.learner_state_path = path
-        exp.metadata['data_files'][str(path)] = file_hash(path)
+        exp.learner_protocol = stage.get('learner_protocol')
+        exp.metadata['data_files'][str(path)] = state_hash
     return exp

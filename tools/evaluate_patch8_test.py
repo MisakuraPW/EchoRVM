@@ -35,6 +35,7 @@ def main():
     parser.add_argument('--data-root', type=Path, default=Path('/root/autodl-tmp/datasets/EchoNet-Dynamic'))
     parser.add_argument('--stages', nargs='+', default=['seg_decoder_transfer_ft', 'ef_l1_ft'])
     parser.add_argument('--split', choices=['test', 'val_full'], default='test')
+    parser.add_argument('--partition-variant', choices=['random'], help='Locked M variable-cut evaluation only')
     args = parser.parse_args()
     import torch
     from research_pipeline.artifacts import file_hash, mark_done, run_lock, verify_done, write_json
@@ -50,10 +51,19 @@ def main():
     locked = {s: locked_checkpoint(args.root, args.tag, s) for s in stages}
     if args.split == 'test' and any(v[1].get('smoke') or v[1].get('synthetic') for v in locked.values()):
         raise ValueError('Smoke/synthetic checkpoints cannot open formal TEST labels')
+    if args.partition_variant and any(
+            v[3]['config']['adapter'] != 'research_pipeline.variable_clip:build' or
+            not v[3]['config']['stage'].get('compare_variable') for v in locked.values()):
+        raise ValueError('Alternate partitions are only defined for the M feasibility arms')
     output = args.root / 'result' / (args.tag + '_' + args.split)
+    if args.partition_variant:
+        output /= 'partition_random'
     with run_lock(output):
         binding = {s: dict(checkpoint=str(v[2]), sha256=file_hash(v[2]),
                            selected_epoch=v[1]['selected_epoch']) for s, v in locked.items()}
+        if args.partition_variant:
+            for entry in binding.values():
+                entry['partition_variant'] = args.partition_variant
         selection_path = output / 'selection_lock.json'
         if selection_path.exists() and json.loads(selection_path.read_text()) != binding:
             raise ValueError('TEST selection changed; do not overwrite prior evaluation')
@@ -75,6 +85,8 @@ def main():
                 payload = torch.load(path, map_location='cpu', weights_only=False)
                 exp.model.load_state_dict(payload['model'], strict=True)
                 exp.model.requires_grad_(False)
+                if args.partition_variant:
+                    exp.eval_mode = args.partition_variant
                 data = cfg['data']
                 manifest = build_manifest(args.data_root, seed=data.get('seed', 42),
                                           recent_frames=data['recent_frames'], local_frames=data['local_frames'],

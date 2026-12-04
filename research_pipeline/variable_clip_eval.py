@@ -53,66 +53,109 @@ def frame_coverage(rows):
     return [(r['sample_id'], r['patient'], r['source_frame_ids'], r.get('source_frame')) for r in rows]
 
 
-def matched_summary(config, output):
-    """Publish split-specific paired differences without choosing arms on TEST."""
+def historical_result(split, task, weights, ef_root, ar_root, ar_tag):
+    """Read existing locked A-R observations, never rebuild the old models."""
+    if task=='ef':
+        from tools.run_ar_ef_geometry import windows
+
+        old = ef_root/f'e0_{split}'
+        if not verify_done(old):
+            return None
+        summary = json.loads((old/'summary.json').read_text(encoding='utf-8'))
+        if summary['checkpoint_sha256'] != weights:
+            raise ValueError('Historical EF evidence does not use the archived VAL-selected A-R weight')
+        return {name:dict(metrics=summary['metrics'][name], evidence=str(old),
+                    keys=sorted((r['patient'],r['start'],r['target']) for r in windows(old,name)))
+                for name in ('single','five')}
+    sfx = 'val_full' if split=='val' else 'test'
+    old = ar_root/'result'/f'{ar_tag}_{sfx}'/'seg_full_coverage_ft'
+    if not verify_done(old):
+        return None
+    summary = json.loads((old/'summary.json').read_text(encoding='utf-8'))
+    if summary['checkpoint_sha256'] != weights:
+        raise ValueError('Historical segmentation evidence does not use the archived VAL-selected A-R weight')
+    rows = json.loads((old/'observations.json').read_text(encoding='utf-8'))
+    return {'single':dict(metrics=summary['metrics'],evidence=str(old),keys=historical_keys(rows,task))}
+
+
+def historical_keys(rows, task):
+    if task=='ef':
+        return sorted((r['patient'],r['source_frame_ids'][0],r['target']) for r in rows)
+    return sorted((r['patient'],int(r['source_frame']),int(r['target_position']),int(r['target_pixels']),
+                   r.get('coverage_kind',''),int(r.get('left_padding_frames',0))) for r in rows)
+
+
+def matched_summary(config, output, baseline, ef_root, ar_root, ar_tag):
+    """Contrast the two M readouts on exactly the same windows and cite A-R descriptively."""
     from .artifacts import layout
     from .engine import csv_rows
 
     root = layout(config)['result']
-    cohorts, table, result = {}, [], {}
-    for split, parent in [('val',root), ('test',root.with_name(root.name+'_test'))]:
+    table = []
+    result = dict(baseline=baseline, selection='M checkpoint selected on full VAL under fixed L16',
+                  interpretation='A-R vs M is historical and descriptive: additional SSL and FT, early stopping, '
+                  'segmentation selection coverage, and real-only boundary encoding can differ. '
+                  'Only fixed vs random at the same M checkpoint isolates the inference partition.')
+    lock = json.loads((output/'inference_lock.json').read_text(encoding='utf-8'))
+    for split, sfx in [('val','val_full'), ('test','test')]:
+        parent = root.with_name(root.name+'_'+sfx)
         result[split] = {}
-        primary_patients, five_patients = {}, {}
         for spec in config['stages']:
             task, arm = spec['kind'], spec['id']
             if task=='mae':
                 continue
-            directory = parent/arm
-            if not verify_done(directory):
-                raise ValueError(f'Unsealed {split} result: {arm}')
-            read = lambda name: json.loads((directory/name).read_text(encoding='utf-8'))
-            summary, rows, patients = read('summary.json'), read('observations.json'), read('patients.json')
-            coverage = frame_coverage(rows)
-            key = (task,split)
-            field = 'absolute_error' if task=='ef' else 'dice'
-            if key not in cohorts:
-                cohorts[key] = (coverage, patients)
-            if cohorts[key][0] != coverage:
-                raise ValueError(f'Unmatched {split} frames in {arm}')
-            base = dict(metrics=summary['metrics'], selected_epoch=summary['selected_epoch'],
-                        paired_vs_F=paired_bootstrap(cohorts[key][1],patients,field),
-                        grouping=spec['eval_partition'], wall_seconds=summary['wall_seconds'])
-            primary_patients[arm] = patients
-            table.append(dict(arm=arm, split=split, windows='primary', **base['metrics']))
-            if 'multiwindow_metrics' in summary:
-                extra = read('multiwindow.json')
-                key = (task,split,'five')
-                coverage = frame_coverage(extra['observations'])
-                if key not in cohorts:
-                    cohorts[key] = (coverage,extra['patients'])
-                if cohorts[key][0] != coverage:
-                    raise ValueError(f'Unmatched five-window source frames in {arm}')
-                base['five'] = dict(metrics=extra['metrics'],
-                    paired_vs_F=paired_bootstrap(cohorts[key][1],extra['patients'],field))
-                five_patients[arm] = extra['patients']
-                table.append(dict(arm=arm,split=split,windows='five_distinct',**extra['metrics']))
-            result[split][arm] = base
-        result[split]['matched_contrasts'] = {}
-        for task,field in (('ef','absolute_error'),('seg','dice')):
-            for a,b in (('F','M'), ('Fplus','Mplus'), ('Mplus','J'), ('Fplus','J')):
-                first, second = f'{a}_{task}', f'{b}_{task}'
-                contrast = dict(primary=paired_bootstrap(primary_patients[first],primary_patients[second],field))
-                if first in five_patients:
-                    contrast['five'] = paired_bootstrap(five_patients[first],five_patients[second],field)
-                result[split]['matched_contrasts'][f'{second}_minus_{first}'] = contrast
+            history = historical_result(split,task,baseline[task]['checkpoint_sha256'],ef_root,ar_root,ar_tag)
+            modes = {}
+            for mode,directory in (('fixed16',parent/arm),('variable_q',parent/'partition_random'/arm)):
+                if not verify_done(directory):
+                    raise ValueError(f'Unsealed {split} result: {directory}')
+                read = lambda name: json.loads((directory/name).read_text(encoding='utf-8'))
+                summary = read('summary.json')
+                expected = lock['checkpoints'][arm]
+                if summary['checkpoint_sha256']!=expected['sha256'] or summary['selected_epoch']!=expected['epoch']:
+                    raise ValueError('Inference arm used a different checkpoint from the VAL selection lock')
+                modes[mode] = dict(single=dict(metrics=summary['metrics'], patients=read('patients.json'),
+                                               observations=read('observations.json')))
+                if task=='ef':
+                    modes[mode]['five'] = read('multiwindow.json')
+            fit = json.loads((root/arm/'summary.json').read_text(encoding='utf-8'))
+            result[split][arm] = scores = dict(actual_m_ft_epochs=fit['epoch'], m_ssl_extra_epochs=40,
+                                             selected_epoch=lock['checkpoints'][arm]['epoch'], endpoints={})
+            for window,m_fixed in modes['fixed16'].items():
+                m_var = modes['variable_q'][window]
+                a, b = m_fixed['observations'], m_var['observations']
+                if frame_coverage(a) != frame_coverage(b):
+                    raise ValueError(f'Unmatched {split}/{window} windows in {arm}')
+                endpoint = scores['endpoints'][window] = dict(
+                    fixed16=m_fixed['metrics'],variable_q=m_var['metrics'],
+                    variable_path_change_rate=sum(x['partition_lengths']!=y['partition_lengths']
+                                                  for x,y in zip(a,b))/len(a),
+                    paired_variable_minus_fixed=paired_bootstrap(m_fixed['patients'],m_var['patients'],
+                                                                 'absolute_error' if task=='ef' else 'dice'))
+                for label, data in (('M_fixed16',m_fixed),('M_variable_q',m_var)):
+                    table.append(dict(arm=label,task=task,split=split,windows=window,**data['metrics']))
+                if history is None:
+                    endpoint['AR400'] = dict(status='archived observation files unavailable')
+                    continue
+                old = history[window]
+                matched = historical_keys(a,task)==old['keys']
+                endpoint['AR400'] = dict(metrics=old['metrics'], evidence=old['evidence'], matched_population=matched)
+                table.append(dict(arm='AR400_historical',task=task,split=split,windows=window,
+                                  matched_population=matched,**old['metrics']))
+                if matched:
+                    fields = ('mae_pp','rmse_pp','bias_pp') if task=='ef' else ('dice_mean','dice_global_mean')
+                    endpoint['descriptive_minus_AR400'] = {
+                        label:{k: metrics[k]-old['metrics'][k] for k in fields}
+                        for label,metrics in (('fixed16',m_fixed['metrics']),('variable_q',m_var['metrics']))}
     write_json(output/'comparison.json',result)
     csv_rows(output/'comparison.csv',table)
 
 
 def audits(config, output):
     root, tag = Path(config['run']['root']), config['run']['tag']
-    for task in ('ef','seg'):
-        for stage in (f'M_{task}', f'A_{task}', f'J_{task}'):
+    for spec in config['stages']:
+        if spec['kind'] in {'ef','seg'}:
+            task, stage = spec['kind'], spec['id']
             directory = output/stage
             _, summary, path, request = locked_checkpoint(root,tag,stage)
             binding = dict(weights=file_hash(path), selection_epoch=summary['selected_epoch'], split='val',

@@ -1,4 +1,4 @@
-"""Matched variable-Clip continuation; smoke and plan never open TEST labels."""
+"""M feasibility by default; opt-in A/J policy continuation from a finished M run."""
 
 import argparse
 import copy
@@ -14,7 +14,7 @@ from research_pipeline.config import safe_name, validate
 from tools.evaluate_patch8_test import locked_checkpoint
 
 
-AR_SSL400 = 'b2a06c2f7f8f61b58089053906aebcbe4525c1f71309969c2fe3ce85cacfcecb'
+AR_SSL400 = 'b2a06c2f7f8f61b58089053906aebecb4525c1f71309969c2fe3ce85cacfcecb'
 TASKS = {'ef': 'ef_l1_ft', 'seg': 'seg_full_coverage_ft'}
 
 
@@ -37,9 +37,15 @@ def original(root, tag):
     ssl = verify_inputs(directory)
     if request['data'] != ssl['data'] or not request['data'].get('ssl_manifest'):
         raise ValueError('A-R request and sealed unlabeled data inventory do not match')
-    configs = {}
+    configs, baseline = {}, {}
     for task, name in TASKS.items():
-        trained, _, _, fitted = locked_checkpoint(root,tag,name)
+        trained = root/'result'/tag/name
+        if not verify_done(trained):
+            raise ValueError(f'Missing sealed historical task result: {trained}')
+        selected = read(trained/'summary.json')
+        if selected['selection'] != 'VAL only' or selected.get('smoke') or selected.get('synthetic'):
+            raise ValueError(f'Historical task result is not a formal VAL lock: {trained}')
+        fitted = read(trained/'request.json')
         protocol = verify_inputs(trained)
         config = fitted['config']
         if (protocol['source'] != AR_SSL400 or config['data'] != protocol['data'] or
@@ -47,17 +53,20 @@ def original(root, tag):
                 {k:v for k,v in config['training'].items() if k!='run_until_epoch'} != protocol['training']):
             raise ValueError(f'{task}: request does not match the sealed A-R task protocol')
         configs[task] = config
+        baseline[task] = dict(epoch=selected['selected_epoch'], training=protocol['training'],
+                              checkpoint_sha256=selected['checkpoints'][selected['best_file']]['sha256'],
+                              selection_protocol='Original VAL subset for segmentation; original fixed W64 for EF')
         path = Path(config['data']['manifest'])
         if 'test' in read(path):
             raise ValueError('Downstream manifest must not contain TEST')
         if task == 'seg' and 'test' in read(config['data']['coverage_manifest']):
             raise ValueError('Coverage manifest must not contain TEST')
-    return request, configs, source
+    return request, configs, source, baseline
 
 
 def build_plan(ref, task_cfgs, source, *, root, tag, cap=64, ft_epochs=100, smoke=False, cpu=False):
     if not 16 <= cap <= 64 or not 1 <= ft_epochs <= 100:
-        raise ValueError('Require 16..64 length cap and 1..100 matched FT epochs')
+        raise ValueError('Require 16..64 length cap and 1..100 maximum FT epochs')
     result = copy.deepcopy(ref)
     result.pop('stage', None)
     result.update(adapter='research_pipeline.variable_clip:build',
@@ -85,28 +94,49 @@ def build_plan(ref, task_cfgs, source, *, root, tag, cap=64, ft_epochs=100, smok
                 value[key] = request['stage'][key]
         result['stages'].append(value)
         return value
-    ssl, ft, actor, more = (1,1,1,1) if smoke else (40,ft_epochs,2,20)
-    for arm, mode in (('F',16), ('M','random')):
-        s = stage(f'{arm}_ssl', ref, source, mode, 16)
-        s['data']['augmentation'] = {'enabled':False}
-        s['training'].update(epochs=ssl, lr=2e-5, warmup_epochs=min(2,ssl), patience=None,
-                             eval_every=1 if smoke else 10, save_epochs=[] if smoke else [0,10,20,40])
+    ssl, ft = (1,1) if smoke else (40,ft_epochs)
+    s = stage('M_ssl', ref, source, 'random', 16)
+    s['data']['augmentation'] = {'enabled':False}
+    s['training'].update(epochs=ssl, lr=2e-5, warmup_epochs=min(2,ssl), patience=None,
+                         eval_every=1 if smoke else 10, save_epochs=[] if smoke else [0,10,20,40])
     for task, request in task_cfgs.items():
-        for arm, mode in (('F',16), ('M','random')):
-            value = stage(f'{arm}_{task}', request, f'@{arm}_ssl/final', mode, 16, common_ssl=source)
-            # A predeclared common endpoint makes the optimizer forks exact; VAL still selects inference weights.
-            value['training'].update(epochs=ft, patience=None, warmup_epochs=0,
-                                     checkpoint_every=10, save_epochs=[] if smoke else [10] if ft>=10 else [])
-        value = stage(f'A_{task}', request, f'@M_{task}/final', 'sample','argmax', phase='actor',
-                      actor_batch=2 if smoke else 16)
-        value['training'].update(epochs=actor, effective_batch=2 if smoke else 16, patience=None,
-                                 lr=1e-4, weight_decay=1e-4, warmup_epochs=0, lr_schedule='constant', clip_norm=1.)
-        for arm, parent, train, infer in (('Fplus','F',16,16), ('Mplus','M','random',16), ('J','M','mix','argmax')):
-            value = stage(f'{arm}_{task}', request, f'@{parent}_{task}/final' if arm!='J' else f'@A_{task}/final',
-                          train, infer, phase='joint' if arm=='J' else 'continue', learner_parent=f'{parent}_{task}',
-                          epoch_offset=ft, warm_actor_epochs=actor, actor_batch=2 if smoke else 16)
-            value['training'].update(epochs=more, patience=None, warmup_epochs=0, select_from_epoch=max(1,more-1))
+        value = stage(f'M_{task}', request, '@M_ssl/final', 'random', 16, common_ssl=source,
+                      compare_variable=True)
+        value['training'].update(epochs=ft, warmup_epochs=0, checkpoint_every=10)
     return validate(result)
+
+
+def build_policy_plan(parent):
+    """Fork only from a durable, completed M endpoint (which may have early stopped)."""
+    cfg = copy.deepcopy(parent)
+    cfg['run']['tag'] = safe_name(cfg['run']['tag']+'_policy')
+    cfg['stages'] = []
+    smoke = parent.get('smoke', False)
+    actor, more, batch = (1,1,2) if smoke else (2,20,16)
+    for m in parent['stages']:
+        if m['kind'] not in TASKS:
+            continue
+        name, task = m['id'], m['kind']
+        if name != f'M_{task}' or not m.get('compare_variable'):
+            raise ValueError('Policy requires a completed M feasibility run')
+        endpoint = source_path(parent,dict(source=f'@{name}/final'))
+        info = layout(parent,name)
+        summary = read(info['result']/'summary.json')
+        resume = info['ckpt']/'last.pt'
+        m = {k:copy.deepcopy(v) for k,v in m.items() if k!='compare_variable'}
+        a = dict(copy.deepcopy(m),id=f'A_{task}',source=endpoint,partition='sample',eval_partition='argmax',
+                 phase='actor',actor_batch=batch)
+        a['training'].update(epochs=actor,effective_batch=batch,patience=None,lr=1e-4,weight_decay=1e-4,
+                             lr_schedule='constant',clip_norm=1.)
+        j = dict(m,id=f'J_{task}',source=f'@A_{task}/final',partition='mix',eval_partition='argmax',phase='joint',
+                 epoch_offset=summary['epoch'],warm_actor_epochs=actor,actor_batch=batch,
+                 learner_state=str(resume),learner_state_sha256=file_hash(resume),
+                 learner_protocol=summary['protocol_sha256'])
+        j['training'].update(epochs=more,patience=None,select_from_epoch=max(1,more-1))
+        cfg['stages'].extend((a,j))
+    if {s['kind'] for s in cfg['stages']} != set(TASKS):
+        raise ValueError('Both M downstream tasks must be present')
+    return validate(cfg)
 
 
 def preflight(config, source):
@@ -154,19 +184,20 @@ def preflight(config, source):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['plan','smoke','run'])
+    parser.add_argument('action', choices=['plan','smoke','run','policy'])
     parser.add_argument('--tag',required=True)
     parser.add_argument('--root',type=Path,default=Path('/root/autodl-fs/outputs_variable_clip'))
     parser.add_argument('--source-root',type=Path,default=Path('/root/autodl-fs/outputs_cr_stage_a'))
     parser.add_argument('--source-tag',default='patch8_stage_a_v1_AR')
     parser.add_argument('--data-root',type=Path,default=Path('/root/autodl-tmp/datasets/EchoNet-Dynamic'))
+    parser.add_argument('--baseline-ef',type=Path,default=Path('/root/autodl-fs/outputs_ar_ef_pairing/result/ef_pair_20261125/ef_pairing'))
     parser.add_argument('--length-cap',type=int,default=64)
     parser.add_argument('--ft-epochs',type=int,default=100)
     parser.add_argument('--cpu',action='store_true',help='Only for smoke')
     args = parser.parse_args()
     if args.cpu and args.action!='smoke':
         parser.error('--cpu is for smoke only')
-    ref, task_cfgs, source = original(args.source_root,args.source_tag)
+    ref, task_cfgs, source, baseline = original(args.source_root,args.source_tag)
     for request in task_cfgs.values():
         if Path(read(request['data']['manifest'])['root']).resolve() != args.data_root.resolve():
             raise ValueError('Dataset root differs from the sealed A-R TRAIN/VAL protocol')
@@ -174,26 +205,49 @@ def main():
                      ft_epochs=args.ft_epochs,smoke=args.action=='smoke',cpu=args.cpu)
     if args.action=='plan':
         print(json.dumps(cfg,indent=2)); return
+    if args.action=='policy':
+        parent = read(layout(cfg)['result']/'plan.json')
+        if parent.get('smoke') or parent['run']!=cfg['run']:
+            raise ValueError('Policy requires the matching completed formal M tag, not a smoke run')
+        cfg = build_policy_plan(parent)
     out = layout(cfg)['result']/'variable_clip_control'
     with run_lock(out):
         fingerprint = dict(config=cfg,source=file_hash(source),code=code_identity([__file__]))
         path = out/'preflight.json'
-        if path.exists():
+        if args.action=='policy':
+            pass  # Parent completed P0 and binds the learner architecture and length cap.
+        elif path.exists():
             if read(path)['identity'] != fingerprint:
                 raise ValueError('Preflight identity changed; use a fresh tag')
         else:
             write_json(path, dict(identity=fingerprint, trials=preflight(cfg,source)))
         execute(cfg)
         from research_pipeline.variable_clip_eval import audits, matched_summary
-        audits(cfg,out)
         if args.action=='smoke':
             print('Smoke finished, TEST labels unopened.',flush=True)
             return
         stages = [s['id'] for s in cfg['stages'] if s['kind'] in TASKS]
-        subprocess.run([sys.executable,'-u',str(ROOT/'tools/evaluate_patch8_test.py'),
-                        '--root',str(args.root),'--tag',cfg['run']['tag'],'--data-root',str(args.data_root),
-                        '--stages',*stages],cwd=ROOT,check=True)
-        matched_summary(cfg,out)
+        evaluator = [sys.executable,'-u',str(ROOT/'tools/evaluate_patch8_test.py'),
+                     '--root',str(args.root),'--tag',cfg['run']['tag'],'--data-root',str(args.data_root),
+                     '--stages',*stages]
+        if args.action=='run':
+            binding = {name:locked_checkpoint(args.root,cfg['run']['tag'],name)[1] for name in stages}
+            lock = dict(checkpoints={k:dict(epoch=v['selected_epoch'],sha256=v['checkpoints'][v['best_file']]['sha256'])
+                                     for k,v in binding.items()}, partitions=[16,'random'], seed_epoch=0,
+                        random_policy='window-keyed q; no label, prediction, or checkpoint-dependent draws')
+            lock_path = out/'inference_lock.json'
+            if lock_path.exists() and read(lock_path)!=lock:
+                raise ValueError('M inference lock changed; use a new tag')
+            write_json(lock_path,lock)
+            for split in ('val_full','test'):
+                for variant in ([],['--partition-variant','random']):
+                    subprocess.run([*evaluator,'--split',split,*variant],cwd=ROOT,check=True)
+            matched_summary(cfg,out,baseline,args.baseline_ef,args.source_root,args.source_tag)
+            export_results(args.root/'result'/(cfg['run']['tag']+'_val_full'),
+                           args.root/'exports'/f"{cfg['run']['tag']}_val_full.zip")
+        else:
+            audits(cfg,out)
+            subprocess.run(evaluator,cwd=ROOT,check=True)
         export_results(layout(cfg)['result'],args.root/'exports'/f"{cfg['run']['tag']}.zip")
         export_results(args.root/'result'/(cfg['run']['tag']+'_test'),
                        args.root/'exports'/f"{cfg['run']['tag']}_test.zip")
