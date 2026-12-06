@@ -54,6 +54,26 @@ def test_prefix_and_motion_never_include_future_or_annotations(monkeypatch):
         describe(None,x)
 
 
+def test_cuda_collation_list_keys_survive_descriptors_and_scoring(monkeypatch):
+    from tools import run_mt_observe as mt
+    frozen = object.__new__(mt.Frozen)
+    frozen.device = torch.device('cpu')
+    frozen.cfg = {'runtime':{'precision':'fp32'}}
+    frozen.shared = None
+    frozen.task = {'ef':SimpleNamespace(model=None)}
+    key = ('p',7,64)
+    sample = dict(key=list(key),video=torch.zeros(64,3,112,112),fps=50,
+                  labels=[dict(view='ef_single',sample_id='ef_single:0',target=torch.tensor(50.))])
+    monkeypatch.setattr(mt,'describe',lambda model,x:(torch.ones(len(x),8),torch.ones(len(x),8,16,16)))
+    def fake_cost(model,exp,samples,actions,task,boundaries):
+        assert samples[0]['key']==key and task=='ef' and actions==[1]
+        return [dict(cost=2.,possible=True)]
+    monkeypatch.setattr(mt,'score_windows',fake_cost)
+    got, = frozen.score([sample],{'fixed16':{key:FIXED}})
+    assert got['key']==key and got['rows'][0]['action']==FIXED
+    assert got['features'][1].dtype==torch.float16
+
+
 def test_bank_real_input_and_target_identity_match_coverage(tmp_path):
     from tests.test_final_temporal_data import fixture
     from research_pipeline.coverage_repair import CoverageDataset

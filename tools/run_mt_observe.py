@@ -76,26 +76,27 @@ class Frozen:
 
     @torch.inference_mode()
     def descriptors(self, batch):
-        output = {s['key']:None for s in batch}
+        # CUDA DataLoader pinning converts ordinary tuples to lists.
+        output = {tuple(s['key']):None for s in batch}
         active = [s for s in batch if s['key'][2]>=48]
         if active:
             with amp_context(self.cfg,self.device):
                 packed = torch.stack([s['video'][:24] for s in active]).to(self.device, non_blocking=True)
                 state,motion = describe(self.shared,packed)
                 for i,s in enumerate(active):
-                    output[s['key']] = (state[i].float().cpu(), motion[i].cpu().half())
+                    output[tuple(s['key'])] = (state[i].float().cpu(), motion[i].cpu().half())
         return output
 
     @torch.inference_mode()
     def score(self, batch, routes=None, descriptors=True):
         # Cache one row per task/target/action, reusing identical single/five observations.
-        output = {s['key']:dict(key=s['key'],rows=[]) for s in batch}
+        output = {tuple(s['key']):dict(key=tuple(s['key']),rows=[]) for s in batch}
         if descriptors:
             for key,value in self.descriptors(batch).items():
                 output[key]['features'] = value
         pending = defaultdict(list)
         for s in batch:
-            key, n = s['key'],s['key'][2]
+            key, n = tuple(s['key']),s['key'][2]
             groups = defaultdict(list)
             for label in s['labels']:
                 groups[(VIEWS[label['view']],label.get('target_index'))].append(label)
