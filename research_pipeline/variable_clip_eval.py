@@ -133,14 +133,14 @@ def matched_summary(config, output, baseline, ef_root, ar_root, ar_tag):
                     paired_variable_minus_fixed=paired_bootstrap(m_fixed['patients'],m_var['patients'],
                                                                  'absolute_error' if task=='ef' else 'dice'))
                 for label, data in (('M_fixed16',m_fixed),('M_variable_q',m_var)):
-                    table.append(dict(arm=label,task=task,split=split,windows=window,**data['metrics']))
+                    table.append(dict(arm=label,task=task,split=split,window_mode=window,**data['metrics']))
                 if history is None:
                     endpoint['AR400'] = dict(status='archived observation files unavailable')
                     continue
                 old = history[window]
                 matched = historical_keys(a,task)==old['keys']
                 endpoint['AR400'] = dict(metrics=old['metrics'], evidence=old['evidence'], matched_population=matched)
-                table.append(dict(arm='AR400_historical',task=task,split=split,windows=window,
+                table.append(dict(arm='AR400_historical',task=task,split=split,window_mode=window,
                                   matched_population=matched,**old['metrics']))
                 if matched:
                     fields = ('mae_pp','rmse_pp','bias_pp') if task=='ef' else ('dice_mean','dice_global_mean')

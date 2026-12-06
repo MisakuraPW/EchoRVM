@@ -269,6 +269,8 @@ def test_synthetic_file_smoke_exercises_pipeline_without_test_labels(tmp_path, m
 
 
 def test_m_report_reuses_baseline_without_f_or_old_task_weights(tmp_path, monkeypatch):
+    import csv
+
     from research_pipeline import variable_clip_eval as evaluation
     from research_pipeline.artifacts import mark_done
 
@@ -281,7 +283,7 @@ def test_m_report_reuses_baseline_without_f_or_old_task_weights(tmp_path, monkey
         rows = [dict(sample_id='one',patient='p',source_frame_ids=[8,9],target=25.,source_frame='9',
                      target_position=1,target_pixels=100)]
         patients = [dict(patient='p',absolute_error=1.,dice=.9)]
-        metrics = dict(mae_pp=1.,rmse_pp=1.,bias_pp=1.,dice_mean=.9,dice_global_mean=.9)
+        metrics = dict(mae_pp=1.,rmse_pp=1.,bias_pp=1.,dice_mean=.9,dice_global_mean=.9,windows=1)
         write_json(root/f'M_{task}'/'summary.json',dict(epoch=13))
         for split in ('val_full','test'):
             parent = root.with_name(root.name+'_'+split)
@@ -299,7 +301,7 @@ def test_m_report_reuses_baseline_without_f_or_old_task_weights(tmp_path, monkey
     def archive(split,task,*unused):
         if task=='seg':
             return None
-        old = dict(metrics=dict(mae_pp=2.,rmse_pp=2.,bias_pp=2.),evidence='archive',keys=[('p',8,25.)])
+        old = dict(metrics=dict(mae_pp=2.,rmse_pp=2.,bias_pp=2.,windows=1),evidence='archive',keys=[('p',8,25.)])
         return dict(single=old,five=old)
     monkeypatch.setattr(evaluation,'historical_result',archive)
     evaluation.matched_summary(cfg,control,{k:dict(checkpoint_sha256=k) for k in ('ef','seg')},tmp_path,tmp_path,'AR')
@@ -308,3 +310,7 @@ def test_m_report_reuses_baseline_without_f_or_old_task_weights(tmp_path, monkey
     assert ef['AR400']['matched_population'] and ef['variable_path_change_rate']==1
     assert ef['descriptive_minus_AR400']['variable_q']['mae_pp']==-1
     assert result['M_seg']['endpoints']['single']['AR400']['status']=='archived observation files unavailable'
+    with (control/'comparison.csv').open(encoding='utf-8-sig', newline='') as fp:
+        rows = list(csv.DictReader(fp))
+    assert {r['window_mode'] for r in rows} == {'single', 'five'}
+    assert {r['windows'] for r in rows} == {'1'}
