@@ -74,6 +74,25 @@ def test_cuda_collation_list_keys_survive_descriptors_and_scoring(monkeypatch):
     assert got['features'][1].dtype==torch.float16
 
 
+def test_pilot_timed_branch_normalizes_dataloader_keys(monkeypatch):
+    from tools import run_mt_observe as mt
+    keys = [('p',i,64) for i in range(4)]
+    bank = SimpleNamespace(keys=keys)
+    frozen = SimpleNamespace(device=torch.device('cpu'),cfg={'runtime':{}})
+    def fake_loader(dataset,cfg,selection,training):
+        return [[dict(key=list(k)) for k in keys[:2]],[dict(key=list(k)) for k in keys[2:]]]
+    calls = []
+    def score(batch,routes=None,descriptors=True):
+        if routes:
+            calls.extend(routes['measured'][r['key']] for r in batch)
+    frozen.score = score
+    frozen.descriptors = lambda batch: None
+    monkeypatch.setattr(mt,'loader',fake_loader)
+    selected = mt.pilot(frozen,bank,lambda **kw: None,smoke=True)
+    assert selected['selected']==dict(micro_batch=2,num_workers=0)
+    assert set(calls)=={0,1,2}
+
+
 def test_bank_real_input_and_target_identity_match_coverage(tmp_path):
     from tests.test_final_temporal_data import fixture
     from research_pipeline.coverage_repair import CoverageDataset

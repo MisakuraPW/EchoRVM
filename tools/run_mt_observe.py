@@ -130,8 +130,12 @@ class Frozen:
 
 
 def run_loader(frozen, dataset, batch, workers):
-    return loader(dataset,dict(runtime=frozen.cfg['runtime'],training=dict(seed=42,effective_batch=batch)),
-                  dict(micro_batch=batch,num_workers=workers),training=False)
+    stream = loader(dataset,dict(runtime=frozen.cfg['runtime'],training=dict(seed=42,effective_batch=batch)),
+                    dict(micro_batch=batch,num_workers=workers),training=False)
+    for samples in stream:
+        for sample in samples:
+            sample['key'] = tuple(sample['key'])
+        yield samples
 
 
 def pilot(frozen, bank, beat, smoke):
