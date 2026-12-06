@@ -145,9 +145,11 @@ def evaluate(exp, cfg, selection, heartbeat, validation_loader=None):
                 loss_sum += float(loss)*len(samples)
                 count += len(samples)
                 heartbeat(phase='validation', completed=count, total=len(exp.val))
-        metrics, patients = summarize(rows, exp.task)
         if not math.isfinite(loss_sum):
             raise FloatingPointError('Nonfinite validation loss')
+        if hasattr(exp,'reduce_evaluation'):
+            return (*exp.reduce_evaluation(rows), rows)
+        metrics, patients = summarize(rows, exp.task)
         return loss_sum/count, metrics, patients, rows
     finally:
         set_rng_state(rng)
@@ -444,7 +446,8 @@ def run_training(cfg, source):
         with torch.no_grad():
             exp.preview(preview_samples, output / 'previews')
         write_json(output / 'observations.json', observations)
-        write_json(output / 'strata.json', stratify(observations, exp.task))
+        write_json(output / 'strata.json', exp.stratify_evaluation(observations) if hasattr(exp,'stratify_evaluation')
+                   else stratify(observations, exp.task))
         write_json(output / 'patients.json', patients)
         csv_rows(output / 'patients.csv', patients)
         publish_history(output, progress['history'], diagnostic)

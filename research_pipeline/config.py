@@ -67,7 +67,7 @@ def validate(config):
         if name in known:
             raise ValueError(f'Duplicate stage: {name}')
         kind = stage.get('kind')
-        if kind not in {'mae', 'ef', 'seg', 'representation', 'streaming', 'mechanisms', 'forward_diagnostics'}:
+        if kind not in {'mae', 'ef', 'seg', 'joint', 'representation', 'streaming', 'mechanisms', 'forward_diagnostics'}:
             raise ValueError(f'Unsupported stage kind: {kind}')
         if kind == 'streaming' and set(stage.get('audit', {})) - {'max_frames', 'max_cases', 'atol', 'rtol'}:
             raise ValueError('Unsupported streaming audit override')

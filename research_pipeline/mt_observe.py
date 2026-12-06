@@ -126,7 +126,7 @@ def expected_cost(logits, costs, scale):
     return (logits.softmax(-1)*(costs-costs[:, FIXED:FIXED+1])/scale).sum(-1).mean()
 
 
-def build_bank(ef_manifest, seg_manifest, split, seed, cap=None, include_five=True):
+def build_bank(ef_manifest, seg_manifest, split, seed, cap=None, include_five=True, epoch=0):
     from tools.run_ar_ef_pairing import uniform_starts
 
     train = split == 'train'
@@ -134,6 +134,9 @@ def build_bank(ef_manifest, seg_manifest, split, seed, cap=None, include_five=Tr
                        max_prefix=0,training=train,seed=seed,allow_test=split=='test')
     seg = CoverageDataset(seg_manifest,split,training=train,seed=seed,allow_test=split=='test',
                           positions='balanced' if train else 'all')
+    if train:
+        ef.set_epoch(epoch)
+        seg.set_epoch(epoch)
     def panel(patients):
         patients = sorted(set(patients))
         if cap is None:
