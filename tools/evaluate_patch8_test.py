@@ -35,7 +35,8 @@ def main():
     parser.add_argument('--data-root', type=Path, default=Path('/root/autodl-tmp/datasets/EchoNet-Dynamic'))
     parser.add_argument('--stages', nargs='+', default=['seg_decoder_transfer_ft', 'ef_l1_ft'])
     parser.add_argument('--split', choices=['test', 'val_full'], default='test')
-    parser.add_argument('--partition-variant', choices=['random'], help='Locked M variable-cut evaluation only')
+    parser.add_argument('--partition-variant', choices=['random','fixed16','permuted'],
+                        help='Locked M or J-EF alternate cuts')
     args = parser.parse_args()
     import torch
     from research_pipeline.artifacts import file_hash, mark_done, run_lock, verify_done, write_json
@@ -51,13 +52,14 @@ def main():
     locked = {s: locked_checkpoint(args.root, args.tag, s) for s in stages}
     if args.split == 'test' and any(v[1].get('smoke') or v[1].get('synthetic') for v in locked.values()):
         raise ValueError('Smoke/synthetic checkpoints cannot open formal TEST labels')
-    if args.partition_variant and any(
-            v[3]['config']['adapter'] != 'research_pipeline.variable_clip:build' or
-            not v[3]['config']['stage'].get('compare_variable') for v in locked.values()):
-        raise ValueError('Alternate partitions are only defined for the M feasibility arms')
-    output = args.root / 'result' / (args.tag + '_' + args.split)
     if args.partition_variant:
-        output /= 'partition_random'
+        flag = 'compare_variable' if args.partition_variant == 'random' else 'compare_learned_cuts'
+        if any(v[3]['config']['adapter'] != 'research_pipeline.variable_clip:build' or
+               not v[3]['config']['stage'].get(flag) for v in locked.values()):
+            raise ValueError('Alternate partitions require the matching M or J-EF protocol')
+    native_output = output = args.root / 'result' / (args.tag + '_' + args.split)
+    if args.partition_variant:
+        output /= 'partition_'+args.partition_variant
     with run_lock(output):
         binding = {s: dict(checkpoint=str(v[2]), sha256=file_hash(v[2]),
                            selected_epoch=v[1]['selected_epoch']) for s, v in locked.items()}
@@ -85,8 +87,23 @@ def main():
                 payload = torch.load(path, map_location='cpu', weights_only=False)
                 exp.model.load_state_dict(payload['model'], strict=True)
                 exp.model.requires_grad_(False)
-                if args.partition_variant:
-                    exp.eval_mode = args.partition_variant
+                if args.partition_variant == 'random':
+                    exp.eval_mode = 'random'
+                elif args.partition_variant in {'fixed16','permuted'}:
+                    exp.eval_mode = 16
+                if args.partition_variant == 'permuted':
+                    from models.variable_clip import permute_paths
+                    native = native_output/stage
+                    if not verify_done(native):
+                        raise ValueError('Seal native greedy paths before permuting them')
+                    native_info = json.loads((native/'summary.json').read_text())
+                    if native_info['checkpoint_sha256'] != binding[stage]['sha256']:
+                        raise ValueError('Native paths came from a different checkpoint')
+                    rows = json.loads((native/'observations.json').read_text())
+                    seed = 420013
+                    exp.evaluation_paths, donors = permute_paths([r['sample_id'] for r in rows],
+                        [len(r['source_frame_ids']) for r in rows], [r['partition_lengths'] for r in rows], seed)
+                    write_json(dest/'permutation.json', dict(seed=seed, donors=donors, paths=exp.evaluation_paths))
                 data = cfg['data']
                 manifest = build_manifest(args.data_root, seed=data.get('seed', 42),
                                           recent_frames=data['recent_frames'], local_frames=data['local_frames'],
@@ -143,8 +160,11 @@ def main():
                 csv_rows(dest / 'patients.csv', patients)
                 files = ['summary.json', 'protocol.json', 'patients.json', 'observations.json',
                          'strata.json', 'coverage_strata.json']
+                if args.partition_variant == 'permuted':
+                    files.append('permutation.json')
                 supplementary = getattr(adapter, 'supplemental_evaluation_dataset', None)
-                extra = supplementary(cfg, manifest, split, exp.task, test) if supplementary else None
+                extra = (supplementary(cfg, manifest, split, exp.task, test)
+                         if supplementary and args.partition_variant not in {'fixed16','permuted'} else None)
                 if extra is not None:
                     if {r['patient'] for r in extra.records} != test_ids:
                         raise ValueError('Supplementary evaluation changed the locked patient cohort')

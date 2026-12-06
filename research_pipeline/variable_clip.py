@@ -223,7 +223,7 @@ class VariableExperiment(CalibratedExperiment):
         return self._task_loss(output, samples), rows
 
     def evaluate_batch(self, samples, boundaries=False):
-        return self.evaluate_paths(samples, boundaries=boundaries)
+        return self.evaluate_paths(samples, explicit=getattr(self, 'evaluation_paths', None), boundaries=boundaries)
 
     def preview(self, samples, directory):
         # The inherited visualization assumes a fixed tubelet grid.
@@ -261,7 +261,8 @@ class VariableExperiment(CalibratedExperiment):
             self.actor_optimizer.load_state_dict(state['actor_optimizer'])
 
     def before_epoch(self, epoch, cfg, selection, beat):
-        if self.phase not in {'actor', 'joint'} or (self.phase == 'joint' and epoch % 4):
+        joint_pass = (epoch in self.joint_actor_epochs if self.joint_actor_epochs is not None else epoch % 4 == 0)
+        if self.phase not in {'actor', 'joint'} or (self.phase == 'joint' and not joint_pass):
             return dict(actor_updates=self.actor_steps, actor_seconds_cumulative=self.actor_seconds,
                         initial_learner_updates=self.prior_learner_steps)
         from .runtime import loader
@@ -385,6 +386,7 @@ def build(cfg, stage, source, device):
     exp.native_config, exp.pretraining_protocol, exp.seed = reference.native_config, reference.pretraining_protocol, reference.seed
     exp.cap, exp.phase, exp.mode, exp.eval_mode = cap, phase, stage['partition'], stage['eval_partition']
     exp.extra_epochs, exp.epoch_offset = cfg['training']['epochs'], stage.get('epoch_offset',0)
+    exp.joint_actor_epochs = stage.get('joint_actor_epochs')
     exp.warm_actor_epochs, exp.actor_batch = stage.get('warm_actor_epochs',2), stage.get('actor_batch',16)
     exp.rms_sq, exp.entropy_weight, exp.pending_advantages = None, .01, []
     exp.actor_steps, exp.actor_seconds, exp.actor_calibrated, exp.prior_learner_steps = 0, 0., False, 0
@@ -411,7 +413,7 @@ def build(cfg, stage, source, device):
             exp.actor_steps = warm['progress']['global_step']
             task_model.policy.requires_grad_(False)
             exp.metadata['data_files'][str(actor_last)] = file_hash(actor_last)
-    if phase in {'joint','continue'}:
+    if phase in {'joint','continue'} and not stage.get('fresh_learner_optimizer'):
         if phase == 'continue':
             task_model.load_state_dict(torch.load(source,map_location='cpu',weights_only=False)['model'],strict=True)
         path = (Path(stage['learner_state']) if 'learner_state' in stage else

@@ -260,12 +260,52 @@ def test_synthetic_file_smoke_exercises_pipeline_without_test_labels(tmp_path, m
         assert read(a/'summary.json')['checkpoint_sha256']==read(b/'summary.json')['checkpoint_sha256']
         assert frame_coverage(read(a/'observations.json'))==frame_coverage(read(b/'observations.json'))
     assert (val_dir/'partition_random'/'M_ef'/'multiwindow.json').exists()
+    from tools.run_variable_clip_ef_policy import build_plan as ef_policy_plan, replay
+    parent = read(out/'M_ef'/'summary.json')
+    endpoint = layout(cfg,'M_ef')['ckpt']/parent['best_file']
+    je = ef_policy_plan(cfg,endpoint,parent,tag='ef_only',smoke=True)
+    assert [s['id'] for s in je['stages']]==['A_ef','J_ef']
+    assert je['stages'][1]['fresh_learner_optimizer'] and 'learner_state' not in je['stages'][1]
+    assert replay(read(out/'M_ef'/'request.json'),je,endpoint)['max_replay_error_pp']=={'train':0.,'val':0.}
+    execute(je)
+    jroot = layout(je)['result']
+    warm = torch.load(layout(je,'A_ef')['ckpt']/'last.pt',weights_only=False)
+    joint = torch.load(layout(je,'J_ef')['ckpt']/'last.pt',weights_only=False)
+    assert warm['progress']['global_step']==2 and joint['progress']['global_step']==2
+    assert joint['adapter_state']['prior_learner_steps']==0
+    assert joint['adapter_state']['actor_steps']==4
+    assert any(not torch.equal(v,joint['model'][k]) for k,v in warm['model'].items() if k.startswith('backbone.'))
+    assert any(not torch.equal(v,joint['model'][k]) for k,v in warm['model'].items() if k.startswith('policy.'))
+    jargs = ['evaluate_patch8_test','--root',str(tmp_path/'out'),'--data-root',str(tmp_path),
+             '--tag','ef_only_smoke','--stages','J_ef','--split','val_full']
+    for variant in ([],['--partition-variant','fixed16'],['--partition-variant','permuted']):
+        monkeypatch.setattr('sys.argv',jargs+variant)
+        evaluate_patch8_test.main()
+    jval = jroot.with_name(jroot.name+'_val_full')
+    assert verify_done(jval/'partition_permuted'/'J_ef')
+    assert (jval/'J_ef'/'multiwindow.json').is_file()
+    assert not (jval/'partition_fixed16'/'J_ef'/'multiwindow.json').exists()
     monkeypatch.setattr('sys.argv',args+['--partition-variant','random'])
     def no_test(*args,**kwargs):
         pytest.fail('A smoke checkpoint attempted to open TEST')
     monkeypatch.setattr('utils.final_temporal_data.build_manifest',no_test)
     with pytest.raises(ValueError,match='cannot open formal TEST'):
         evaluate_patch8_test.main()
+
+
+def test_ef_only_policy_plan_locks_joint_schedule():
+    from tools.run_variable_clip_ef_policy import build_plan as ef_policy_plan
+    parent = build_plan(config('mae'),{k:config(k) for k in ('ef','seg')},'/native.pt',root='/out',tag='M')
+    selected = dict(epoch=29,selected_epoch=19,best_file='best.pt',checkpoints={'best.pt':{'sha256':'lock'}})
+    for budget, passes in ((8,[0,4]),(12,[0,4,8])):
+        cfg = ef_policy_plan(parent,Path('/best.pt'),selected,tag='J',joint_epochs=budget)
+        a,j = cfg['stages']
+        assert a['epoch_offset']==29 and j['epoch_offset']==31
+        assert j['training']['epochs']==budget and j['joint_actor_epochs']==passes
+        assert j['training']['min_delta']==0 and j['training']['select_from_epoch']==1
+        assert j['eval_partition']=='argmax' and j['training']['effective_batch']==32
+    with pytest.raises(ValueError,match='Lock either'):
+        ef_policy_plan(parent,Path('/best.pt'),selected,tag='J',joint_epochs=9)
 
 
 def test_m_report_reuses_baseline_without_f_or_old_task_weights(tmp_path, monkeypatch):

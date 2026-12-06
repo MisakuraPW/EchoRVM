@@ -124,3 +124,35 @@ windows can differ.
 The result-only exports are `<tag>.zip`, `<tag>_val_full.zip` and
 `<tag>_test.zip`. Primary evaluations and `partition_random/` are stored
 separately inside the corresponding evaluation directories.
+
+## J-EF: one learned-cut follow-up
+
+This separate entry uses the sealed M-EF **VAL-best epoch 19** (SHA256 pinned
+in code). It never launches SSL, segmentation, or the two-task `policy` queue.
+
+```bash
+python -u tools/run_variable_clip_ef_policy.py plan --tag variable_clip_j_ef_20261206
+python -u tools/run_variable_clip_ef_policy.py smoke --tag variable_clip_j_ef_20261206
+python -u tools/run_variable_clip_ef_policy.py run --tag variable_clip_j_ef_20261206
+```
+
+The smoke uses a separate `_smoke` tag, runs both phases on a small TRAIN/VAL
+slice and never opens TEST labels. The formal run replays fixed16 from the
+parent on a fixed TRAIN/VAL panel, tunes execution parameters on the real GPU,
+and has two actor warm-up epochs followed by 12 learner epochs. A predeclared
+lower-budget run can use `--joint-epochs 8` before training starts. A is an
+initialization phase of J, not an independent comparison candidate. The
+learner starts fresh AdamW at `1e-5`, not the M epoch-29 optimizer; only the
+new actor state carries from warm-up. Learner batch is 32, actor batch is 16.
+An actor pass precedes epochs 1, 5, and 9 (1 and 5 for the 8-epoch plan).
+The last two learner epochs use argmax instead of the 50/25/25 mixture.
+Resume the same version, command and tag from durable epoch boundaries.
+
+Every J epoch is eligible for selection by full VAL native single-window MAE
+(strict improvement, earliest on ties). The locked J receives full native,
+fixed16 and whole-path-permuted single-window VAL and TEST evaluations on the
+same source frames, plus native five-window VAL and TEST. The permutation
+uses native cuts from other windows, not labels, and preserves the cut
+distribution. `learned_cut_comparison/comparison.json` records path diversity,
+paired MAE, and the historical baseline. A gain over M alone does not identify
+the effect of the cut policy. Archives are separate from checkpoints.
