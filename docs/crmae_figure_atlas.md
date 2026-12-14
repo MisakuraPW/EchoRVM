@@ -71,3 +71,31 @@ panel or matched cross-architecture task/cost frontier is claimed.
 Open `outputs/crmae_figure_atlas_v1/index.html`. The companion figure index,
 per-case pseudonymous CSVs and probe metadata preserve the denominators and
 source conditions; raw identifiers and original videos are not exported.
+
+## TED original-grid recheck (P01b/P02b)
+
+```powershell
+python -u tools/crmae_atlas_ted_grid_audit.py
+```
+
+This separate image-only audit writes `probe_ted_native_grid.json` and never
+overwrites the first `probe_ted.json`. It uses local original CAMUS TRAIN
+images under `training/` whose IDs are in the disjoint development lists. It
+validates both ED/ES NIfTI images against the originals: when native y spacing
+is half x spacing, it samples rows `0,2,...` on the same physical grid and
+requires both resulting images to be byte-exact and uniquely paired. Folder
+name equality is not evidence. It applies the same fixed spatial sampling to
+TED, retaining the original 48x48 two-endpoint score >= .995 and uniqueness
+margin >= .005 against all 450 CAMUS development pairs. A finalist would
+also need the verified original mapping, the same native grid, and both
+unresized endpoint similarities >= .995. The audit opens no masks.
+
+The December 15 recheck verified 400 original CAMUS MHD to development NIfTI
+pairings; 374 have different folder numbers. For TED candidates 1-25, 23 had
+verified counterparts on the same native grid and still fell below the score
+gate. The best common-grid two-endpoint score was 0.99284 (0.99264 before
+physical alignment), and the best minimum of the two native-resolution
+scores was 0.99345. None of the 23 was exactly equal at both endpoints. The
+remaining two had no verified original mapping. No TED case was eligible;
+P01b/P02b remain blocked. The thresholds and candidate list were unchanged,
+and other atlas figures were not regenerated.

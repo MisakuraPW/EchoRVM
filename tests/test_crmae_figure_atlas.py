@@ -58,3 +58,23 @@ def test_ted_opposite_is_equal_area_but_not_equal_direction():
     assert x['early']<20<x['late'] and x['gap_fraction']<=.05
     assert x['early_rate']<-.2 and x['late_rate']>.2
     assert opposite(np.arange(41),20,50) is None
+
+
+def test_ted_grid_projection_checks_physical_geometry_and_exact_pixels():
+    from tools.crmae_atlas_ted_grid_audit import packed, square_projection
+
+    identity = (1., 0., 0., 1.)
+    native_grid = ((4, 5), (.308, .154), (2., 3.), identity)
+    raw = np.arange(20, dtype=np.uint8).reshape(5, 4)
+    projected, target_grid = square_projection(raw, native_grid)
+    assert target_grid == ((4, 3), (.308, .308), (2., 3.), identity)
+    assert packed(projected, target_grid) == packed(raw[::2].astype(np.float32), target_grid)
+    assert packed(projected, target_grid) != packed(projected, ((4, 3), (.308, .308), (2., 3.154), identity))
+
+
+def test_ted_grid_keeps_original_score_and_margin_gates():
+    from tools.crmae_atlas_ted_grid_audit import projected_score_pass
+
+    assert projected_score_pass(.995, .005)
+    assert not projected_score_pass(.99499, .10)
+    assert not projected_score_pass(1., .00499)
