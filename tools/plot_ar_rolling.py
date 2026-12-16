@@ -1,0 +1,90 @@
+"""Local progress plots. No TEST input; no checkpoint or image needed."""
+import argparse
+import csv
+from pathlib import Path
+import sys
+import json
+import hashlib
+
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from tools.ar_rolling_stats import compare_rows, read_table, timings
+
+
+def save(fig,dest):
+    fig.savefig(dest,dpi=165,bbox_inches='tight',facecolor='white')
+    plt.close(fig)
+
+
+def draw(source):
+    src = source/'A/AR'
+    for name,stamp in json.loads((src/'DONE.json').read_text()).items():
+        if hashlib.sha256((src/name).read_bytes()).hexdigest()!=stamp:
+            raise ValueError(name)
+    rows = read_table(src)
+    report = compare_rows(rows,rows)
+    stats = timings(json.loads((src/'timing.json').read_text()))
+    dest = source/'plots'
+    dest.mkdir(exist_ok=True)
+    with (dest/'A_pairs.csv').open('w',newline='') as f:
+        w = csv.DictWriter(f,fieldnames=list(report[0]))
+        w.writeheader()
+        w.writerows(report)
+    (dest/'A_timing.json').write_text(json.dumps(stats,indent=2))
+    plt.rcParams.update({'axes.spines.right':False,'axes.spines.top':False,'font.size':10,
+                         'axes.grid':True,'grid.alpha':.22,'axes.axisbelow':True})
+    fig,axes = plt.subplots(2,3,figsize=(12,6),layout='constrained',sharey='row')
+    for col,h in enumerate((128,192,256)):
+        sub = {r['metric']:r for r in report if r['horizon']==h and r['group']=='all'}
+        ends = list(range(64,h+1,16))
+        for j,metric in enumerate(('mae','bias')):
+            ax = axes[j,col]
+            for key,color,style,name in [('right','#565D70','s--','Reset W64'),('left','#007979','o-','Continuous')]:
+                ax.plot(ends,[sub[f'read_{t}_{metric}'][key] for t in ends],style,color=color,label=name,ms=4)
+            ax.set_xticks(ends[::1 if col==0 else 2])
+            if j:
+                ax.axhline(0,color='black',lw=.7)
+                ax.set_xlabel('Real frames received')
+            else:
+                ax.set_title(f"{h}+ frames  |  n = {sub['mean5_mae']['n']}")
+            if col==0:
+                ax.set_ylabel(('MAE (pp)','Signed bias (pp)')[j])
+        if not col:
+            axes[0,col].legend(frameon=False)
+    fig.suptitle('A-R FT21  /  VAL    Same endpoint and C0 window, different state history',weight='bold')
+    save(fig,dest/'A_drift.png')
+    path = source/'B1/metrics.csv'
+    if not path.exists():
+        return
+    with path.open(encoding='utf-8-sig') as f:
+        hist = list(csv.DictReader(f))
+    if not hist:
+        return
+    fig,axes = plt.subplots(1,3,figsize=(12,3.6),layout='constrained')
+    epochs = [int(r['epoch']) for r in hist]
+    val = np.array([float(r['val_mae_pp']) for r in hist])
+    i = val.argmin()
+    axes[0].plot(epochs,val,'o-',ms=3,color='#007979',label='B1 five-read mean')
+    axes[0].plot(epochs,[float(r['val_mae_128']) for r in hist],'s--',ms=3,color='#B95019',label='B1 last')
+    axes[0].axvline(epochs[i],color='black',lw=.8)
+    axes[0].set(xlabel='Epoch',ylabel='VAL MAE (pp)',title=f'Best through epoch {epochs[-1]}: {epochs[i]}')
+    axes[0].legend(frameon=False,fontsize=9)
+    ends = [64,80,96,112,128]
+    sub = {r['metric']:r for r in report if r['horizon']==128 and r['group']=='all'}
+    for ax,key in zip(axes[1:],('mae','bias')):
+        ax.plot(ends,[sub[f'read_{t}_{key}']['left'] for t in ends],'s--',color='#565D70',label='FT21 FP32')
+        ax.plot(ends,[float(hist[i][f'val_{key}_{t}']) for t in ends],'o-',color='#007979',label='B1 BF16')
+        ax.set(xticks=ends,xlabel='Real frames received',ylabel=key.upper()+' (pp)',title='Continuous / VAL n=1,131')
+        ax.legend(frameon=False,fontsize=9)
+    fig.suptitle('Development only   |   provisional precision mismatch until locked FP32 replay')
+    save(fig,dest/'B1_progress.png')
+
+
+if __name__=='__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('result',type=Path)
+    draw(p.parse_args().result)
