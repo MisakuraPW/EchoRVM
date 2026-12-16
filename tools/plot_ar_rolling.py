@@ -20,6 +20,46 @@ def save(fig,dest):
     plt.close(fig)
 
 
+def locked(directory,arm,split):
+    """Use only the existing aggregate intervals, never a held-out label table."""
+    stem = directory/'rolling'/split
+    if not stem.is_dir() and split=='val':
+        stem = directory/'val'
+    filename = stem/(arm+'_continuous_minus_reset.csv')
+    if not filename.exists():
+        return
+    with filename.open(encoding='utf-8-sig') as f:
+        rows = {(int(r['horizon']),r['metric']):r for r in csv.DictReader(f) if r['group']=='all'}
+    fig,axes = plt.subplots(2,3,sharey='row',figsize=(12,6),layout='constrained')
+    for j,h in enumerate((128,192,256)):
+        times = list(range(64,h+1,16))
+        if (h,'read_64_mae') not in rows:
+            for ax in axes[:,j]:
+                ax.set_axis_off()
+            continue
+        points = [rows[h,f'read_{t}_mae'] for t in times]
+        series = lambda key: np.array([float(r[key]) for r in points])
+        top,bottom = axes[:,j]
+        top.plot(times,series('right'),'s--',ms=4,color='#565D70',label='Reset W64')
+        top.plot(times,series('left'),'o-',ms=4,color='#007979',label='Continuous')
+        top.set_title(f"{h}+ frames  |  n = {points[0]['n']}")
+        bottom.axhline(0,color='#333333',lw=.9)
+        bottom.vlines(times,series('lo'),series('hi'),color='#3F7E84',lw=2)
+        bottom.scatter(times,series('delta'),color='#005D63',s=23)
+        bottom.set_xlabel('Real frames received')
+        for ax in axes[:,j]:
+            ax.set_xticks(times[::1 if j==0 else 2])
+        if j==0:
+            top.legend(frameon=False)
+            top.set_ylabel('Instantaneous MAE (pp)')
+            bottom.set_ylabel('Continuous minus reset (pp)')
+    fig.suptitle(f'{arm}  /  {split.upper()}  /  FP32    Same weights and patients within each column'
+                 '\nPatient-paired 95% percentile intervals, 5,000 resamples; lower favors continuous')
+    out = directory/'plots'
+    out.mkdir(exist_ok=True)
+    save(fig,out/(arm+'_'+split+'_locked.png'))
+
+
 def draw(source,arm='B1',parent=None):
     src = (parent or source)/'A/AR'
     for name,stamp in json.loads((src/'DONE.json').read_text()).items():
@@ -57,6 +97,8 @@ def draw(source,arm='B1',parent=None):
             axes[0,col].legend(frameon=False)
     fig.suptitle('A-R FT21  /  VAL    Same endpoint and C0 window, different state history',weight='bold')
     save(fig,dest/'A_drift.png')
+    for split in ('val','test'):
+        locked(source,arm,split)
     path = source/arm/'metrics.csv'
     if not path.exists():
         return
