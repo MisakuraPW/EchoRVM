@@ -56,3 +56,28 @@ For local plots copy A/AR plus B1/metrics.csv only; run
 `python tools/plot_ar_rolling.py <local-result-directory>`.
 No TEST labels are needed for plotting. Keep checkpoints, clinical data
 and per-case records out of Git.
+
+## Conditional B2-balance
+
+Use a **separate checkout** after B1. Do not edit the running pipeline.
+The plan checks only the B1 FP32 post-lock VAL summary. Run is skipped
+unless B1 improves instantaneous MAE (mean per-case absolute error over
+reads 2-5) AND first-read MAE is at least 0.05 pp worse than FT21 or the
+standard single-window MAE is at least 0.05 pp worse than 3.91349.
+Both training commands also require completed B1 and compact probe.
+
+```bash
+python tools/run_ar_balance.py plan --parent "$TAG" --tag ar_balance_20261217
+python tools/run_ar_balance.py smoke --parent "$TAG" --tag ar_balance_20261217
+python tools/run_ar_balance.py run --parent "$TAG" --tag ar_balance_20261217
+```
+
+Same starting SSL400, not the B1 FT checkpoint. Only TRAIN changes:
+with m possible reads, choose a random real W64 with probability
+(m-2)/(2(m-1)) for m>=2 and zero for m=1, otherwise use the original
+B1 sample. Expected first-read weight p+(1-p)/m equals 0.5 when m>=2.
+Short-only cases still contribute 100% first reads. This also changes
+first-position exposure and compute, not a pure loss-weight ablation.
+See train_cold_weight, observed_clips, train_seconds and visited_windows
+in B2/metrics.csv. Selection uses unmodified VAL 128; post-lock VAL/TEST
+compare AR/B1/B2 at identical starts, without fitting another reference.
