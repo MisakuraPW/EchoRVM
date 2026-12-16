@@ -59,7 +59,9 @@ def streaming_loss(net, samples):
         state = step['final_state']
         fifo.append(step['frame_outputs'].mean(2))
         if len(fifo)==4:
-            pred = net.head(torch.cat([v[:k] for v in fifo],1),0).float()*100
+            desc = torch.cat([v[:k] for v in fifo],1)
+            output = net.read_fifo(desc,state) if hasattr(net,'read_fifo') else net.head(desc,0)
+            pred = output.float()*100
             total = total+((pred-y[:k]).abs()/nr[:k]).sum()
     return total/len(samples)
 

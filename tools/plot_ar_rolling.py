@@ -20,8 +20,8 @@ def save(fig,dest):
     plt.close(fig)
 
 
-def draw(source):
-    src = source/'A/AR'
+def draw(source,arm='B1',parent=None):
+    src = (parent or source)/'A/AR'
     for name,stamp in json.loads((src/'DONE.json').read_text()).items():
         if hashlib.sha256((src/name).read_bytes()).hexdigest()!=stamp:
             raise ValueError(name)
@@ -57,7 +57,7 @@ def draw(source):
             axes[0,col].legend(frameon=False)
     fig.suptitle('A-R FT21  /  VAL    Same endpoint and C0 window, different state history',weight='bold')
     save(fig,dest/'A_drift.png')
-    path = source/'B1/metrics.csv'
+    path = source/arm/'metrics.csv'
     if not path.exists():
         return
     with path.open(encoding='utf-8-sig') as f:
@@ -68,8 +68,8 @@ def draw(source):
     epochs = [int(r['epoch']) for r in hist]
     val = np.array([float(r['val_mae_pp']) for r in hist])
     i = val.argmin()
-    axes[0].plot(epochs,val,'o-',ms=3,color='#007979',label='B1 five-read mean')
-    axes[0].plot(epochs,[float(r['val_mae_128']) for r in hist],'s--',ms=3,color='#B95019',label='B1 last')
+    axes[0].plot(epochs,val,'o-',ms=3,color='#007979',label=arm+' five-read mean')
+    axes[0].plot(epochs,[float(r['val_mae_128']) for r in hist],'s--',ms=3,color='#B95019',label=arm+' last')
     axes[0].axvline(epochs[i],color='black',lw=.8)
     axes[0].set(xlabel='Epoch',ylabel='VAL MAE (pp)',title=f'Best through epoch {epochs[-1]}: {epochs[i]}')
     axes[0].legend(frameon=False,fontsize=9)
@@ -77,14 +77,17 @@ def draw(source):
     sub = {r['metric']:r for r in report if r['horizon']==128 and r['group']=='all'}
     for ax,key in zip(axes[1:],('mae','bias')):
         ax.plot(ends,[sub[f'read_{t}_{key}']['left'] for t in ends],'s--',color='#565D70',label='FT21 FP32')
-        ax.plot(ends,[float(hist[i][f'val_{key}_{t}']) for t in ends],'o-',color='#007979',label='B1 BF16')
+        ax.plot(ends,[float(hist[i][f'val_{key}_{t}']) for t in ends],'o-',color='#007979',label=arm+' BF16')
         ax.set(xticks=ends,xlabel='Real frames received',ylabel=key.upper()+' (pp)',title='Continuous / VAL n=1,131')
         ax.legend(frameon=False,fontsize=9)
     fig.suptitle('Development only   |   provisional precision mismatch until locked FP32 replay')
-    save(fig,dest/'B1_progress.png')
+    save(fig,dest/(arm+'_progress.png'))
 
 
 if __name__=='__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('result',type=Path)
-    draw(p.parse_args().result)
+    p.add_argument('--arm',choices=['B1','B2','B2Q'],default='B1')
+    p.add_argument('--parent',type=Path)
+    args = p.parse_args()
+    draw(args.result,args.arm,args.parent)

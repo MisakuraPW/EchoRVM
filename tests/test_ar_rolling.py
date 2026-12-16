@@ -5,6 +5,7 @@ import numpy as np
 
 from models.ef_readout import TemporalEFReadout
 from research_pipeline.ar_rolling import streaming_loss,span
+from research_pipeline.ar_rolling_query import QueryTask
 from tools.run_ar_rolling import trajectory,compare
 from tools.probe_ar_compact_cache import run_stream
 from tools.ar_rolling_stats import compare_rows,paired
@@ -64,6 +65,31 @@ class Tests(unittest.TestCase):
         new,size = run_stream(self.net,x,True,True)
         torch.testing.assert_close(new,baseline,rtol=0,atol=1e-4)
         self.assertEqual((old,size),(99840,9728))
+
+    def test_state_query(self):
+        self.net.exit_name,self.net.mode = 'final','finetune'
+        rng = torch.get_rng_state()
+        net = QueryTask(self.net).eval()
+        self.assertTrue(torch.equal(rng,torch.get_rng_state()))
+        x = self.x.requires_grad_()
+        old = trajectory(self.net,x)
+        new = trajectory(net,x)
+        torch.testing.assert_close(old,new,atol=0,rtol=0)
+        new[:,-1].sum().backward()
+        self.assertGreater(net.query.weight.grad.norm().item(),0)
+        with torch.no_grad():
+            net.query.weight.normal_(0,.02)
+        net.audit = {}
+        y = trajectory(net,x)
+        self.assertFalse(torch.allclose(old,y))
+        self.assertEqual(net.take_audit()['128']['n'],2)
+        torch.testing.assert_close(y,run_stream(net,x,True,True)[0],atol=1e-4,rtol=0)
+        torch.testing.assert_close(y[:,0],net([dict(video=v[:64],prefix_frames=0) for v in x])*100)
+        for t in (64,80,96,112,128):
+            torch.testing.assert_close(y[:,:t//16-3],trajectory(net,x[:,:t]))
+        rows = [dict(video=x[0,:80],target=torch.tensor(30.)),dict(video=x[1],target=torch.tensor(66.))]
+        target = ((y[0,:2]-30).abs().mean()+(y[1]-66).abs().mean())/2
+        torch.testing.assert_close(streaming_loss(net,rows),target)
 
     def test_pairing(self):
         np.testing.assert_allclose(paired(np.arange(10)+3,np.arange(10))[0,2:],[3]*3)

@@ -48,6 +48,22 @@ def probe(cfg,source,dest):
     opt.step()
     opt.zero_grad(set_to_none=True)
     net.eval()
+    norms = {}
+    if hasattr(net,'query'):
+        from types import SimpleNamespace
+        from tools.probe_ar_compact_cache import run_stream
+        with torch.no_grad():
+            assert not torch.count_nonzero(net.query.weight)
+            plain = SimpleNamespace(head=net.head,backbone=net.backbone)
+            torch.testing.assert_close(trajectory(net,x),trajectory(plain,x),atol=0,rtol=0)
+        exp.loss([row]).backward()
+        norms['query_loss'] = float(net.query.weight.grad.norm())
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        with torch.no_grad():
+            assert torch.count_nonzero(net.query.weight)
+            compact,_ = run_stream(net,x,True,True)
+            torch.testing.assert_close(trajectory(net,x),compact,atol=.0001,rtol=0)
     with torch.no_grad():
         reads = trajectory(net,x)
         standard = net([dict(video=x[0,:64],prefix_frames=0)])*100
@@ -59,7 +75,7 @@ def probe(cfg,source,dest):
         torch.testing.assert_close(exp.loss([row]),expected)
     x.requires_grad_(True)
     trajectory(net,x)[:,-1].sum().backward()
-    norms = {'outside_fifo':float(x.grad[:,:16].norm())}
+    norms['outside_fifo'] = float(x.grad[:,:16].norm())
     for name in ('feature_fusion','memory'):
         norms[name] = sum(float(p.grad.norm()) for p in getattr(net.backbone,name).parameters() if p.grad is not None)
     if not all(0<v<float('inf') for v in norms.values()):

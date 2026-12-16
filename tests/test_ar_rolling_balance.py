@@ -49,11 +49,11 @@ class BalanceTests(unittest.TestCase):
             def arm(first,value):
                 return {'128':{'continuous':dict(mae_by_read=[first],mae_instant_2_5=value)}}
             return gate(dict(AR=arm(3.91,4.055),B1=arm(cold,updates),
-                             standard={'single':{'B1':{'mae_pp':w64}}}))['launch']
-        self.assertTrue(branch(4.,3.90,4.0))
-        self.assertTrue(branch(3.9,4.,4.0))
-        self.assertFalse(branch(3.93,3.94,4.0))
-        self.assertFalse(branch(4.,4.,4.06))
+                             standard={'single':{'B1':{'mae_pp':w64}}}))['choice']
+        self.assertEqual(branch(4.,3.90,4.0),'B2')
+        self.assertEqual(branch(3.9,4.,4.0),'B2')
+        self.assertEqual(branch(3.93,3.94,4.0),'B2Q')
+        self.assertIsNone(branch(4.,4.,4.06))
 
 
 if __name__=='__main__':

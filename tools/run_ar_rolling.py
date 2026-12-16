@@ -64,7 +64,14 @@ def trajectory(net, x, independent=False, clock=None):
         indices.append(end-16)
         if end >= 64:
             assert list(indices) == list(range(end-64,end,16))
-            out.append(net.head(torch.cat(list(fifo),1),0).float()*100)
+            cache = torch.cat(list(fifo),1)
+            if hasattr(net,'read_fifo'):
+                if independent:
+                    raise ValueError('Cannot read a state-dependent head without state')
+                y = net.read_fifo(cache,state,record_end=end if x.size(1)>=128 and clock is None else None)
+            else:
+                y = net.head(cache,0)
+            out.append(y.float()*100)
             if clock is not None:
                 torch.cuda.synchronize()
                 clock.append(dict(end=end,ms=1000*(time.perf_counter()-begin),
@@ -109,9 +116,15 @@ def diagnostic(net, cases, dest, independent=False, batch=8):
             x = torch.stack([frames(r,0,horizon) for r in chosen]).cuda()
             if not rows:
                 if not independent:
-                    desc = encode_window(net.backbone,x[:1,:64])['sequences']['final']
-                    torch.testing.assert_close(trajectory(net,x[:1,:64])[:,0],net.head(desc,0)*100)
+                    if hasattr(net,'read_fifo'):
+                        standard = net([dict(video=x[0,:64],prefix_frames=0)])
+                    else:
+                        desc = encode_window(net.backbone,x[:1,:64])['sequences']['final']
+                        standard = net.head(desc,0)
+                    torch.testing.assert_close(trajectory(net,x[:1,:64])[:,0],standard*100)
                 write_json(dest/'timing.json',benchmark(net,x,independent))
+                if hasattr(net,'read_fifo'):
+                    net.audit = {}
             roll,reset = compare(net,x,independent)
             for j,(c,a,b) in enumerate(zip(chosen,roll.tolist(),reset.tolist())):
                 row = dict(case=opaque(c['patient']),target=c['ef'],fps=c['fps'],horizon=horizon)
@@ -127,7 +140,11 @@ def diagnostic(net, cases, dest, independent=False, batch=8):
         raise ValueError('Incomplete or duplicated development rows')
     keys = sorted(set().union(*(r.keys() for r in rows)))
     csv_rows(dest/'paired.csv',[{k:r.get(k) for k in keys} for r in rows])
-    mark_done(dest,['timing.json','paired.csv','progress.json'])
+    files = ['timing.json','paired.csv','progress.json']
+    if hasattr(net,'read_fifo'):
+        write_json(dest/'attention.json',net.take_audit())
+        files.append('attention.json')
+    mark_done(dest,files)
 
 
 def main():

@@ -45,7 +45,10 @@ def run_stream(net,x,compact,audit=False,clock=None):
         del result
         if len(fifo)<4:
             continue
-        pred = projected_readout(net.head,fifo) if compact else net.head(torch.cat(list(fifo),1),0)
+        if hasattr(net,'read_fifo'):
+            pred = net.read_fifo(torch.cat(list(fifo),1),state,projected=compact)
+        else:
+            pred = projected_readout(net.head,fifo) if compact else net.head(torch.cat(list(fifo),1),0)
         reads.append(pred*100.)
         if clock is not None:
             torch.cuda.synchronize()

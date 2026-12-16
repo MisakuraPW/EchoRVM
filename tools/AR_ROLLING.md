@@ -57,20 +57,34 @@ For local plots copy A/AR plus B1/metrics.csv only; run
 No TEST labels are needed for plotting. Keep checkpoints, clinical data
 and per-case records out of Git.
 
-## Conditional B2-balance
+## Mutually exclusive B2-balance and B2Q
 
 Use a **separate checkout** after B1. Do not edit the running pipeline.
 The plan checks only the B1 FP32 post-lock VAL summary. Run is skipped
 unless B1 improves instantaneous MAE (mean per-case absolute error over
 reads 2-5) AND first-read MAE is at least 0.05 pp worse than FT21 or the
 standard single-window MAE is at least 0.05 pp worse than 3.91349.
-Both training commands also require completed B1 and compact probe.
+The printed choice is B2 for this balance condition. When update MAE
+improves but neither cold-start threshold fires, choice is B2Q instead.
+If update MAE does not improve, choice is null and neither will run.
+Both training commands require completed B1 and compact probe.
 
 ```bash
 python tools/run_ar_balance.py plan --parent "$TAG" --tag ar_balance_20261217
 python tools/run_ar_balance.py smoke --parent "$TAG" --tag ar_balance_20261217
 python tools/run_ar_balance.py run --parent "$TAG" --tag ar_balance_20261217
 ```
+
+For B2Q only, substitute `--arm B2Q --tag ar_query_20261217` for the
+balance tag argument. A mismatched arm exits without training. B2Q keeps
+the entire B1 data/loss recipe. Project the updated 384-D state after
+affine-free layer normalization with a zero-initialized biasless linear
+layer. Add its dot product with each segment's normalized pre-position
+mean projected descriptor, divided by 8, to that segment's 16 C0 logits
+before softmax. There are 24,576 additional parameters and no additional
+carried tensors. The same readout is used for all training and scoring.
+See attention.json for ordinary continuous trajectory segment statistics.
+The following sampling change applies **only to B2-balance**.
 
 Same starting SSL400, not the B1 FT checkpoint. Only TRAIN changes:
 with m possible reads, choose a random real W64 with probability
