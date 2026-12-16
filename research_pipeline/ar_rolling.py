@@ -41,7 +41,7 @@ class Sequences(torch.utils.data.Dataset):
                     target=torch.tensor(c['ef'],dtype=torch.float32))
 
 
-def streaming_loss(net, samples):
+def streaming_loss(net, samples, *, early=False):
     # Longest first. Each step shrinks to the still-live prefix of the batch;
     # no fake frames, no reset of surviving rows, no detach across the FIFO.
     ordered = sorted(samples,key=lambda s:len(s['video']),reverse=True)
@@ -58,11 +58,15 @@ def streaming_loss(net, samples):
         step = net.backbone.stream_clip(clip,None if state is None else state[:k])
         state = step['final_state']
         fifo.append(step['frame_outputs'].mean(2))
-        if len(fifo)==4:
+        if len(fifo)==4 or (early and len(fifo)>=2):
             desc = torch.cat([v[:k] for v in fifo],1)
             output = net.read_fifo(desc,state) if hasattr(net,'read_fifo') else net.head(desc,0)
             pred = output.float()*100
-            total = total+((pred-y[:k]).abs()/nr[:k]).sum()
+            err = (pred-y[:k]).abs()
+            if end<64:
+                total = total+.125*err.sum()
+            else:
+                total = total+(.75 if early else 1.)*(err/nr[:k]).sum()
     return total/len(samples)
 
 

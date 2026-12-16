@@ -95,3 +95,27 @@ first-position exposure and compute, not a pure loss-weight ablation.
 See train_cold_weight, observed_clips, train_seconds and visited_windows
 in B2/metrics.csv. Selection uses unmodified VAL 128; post-lock VAL/TEST
 compare AR/B1/B2 at identical starts, without fitting another reference.
+
+## E1: earlier first estimate
+
+Separate directory after completed B1 and B2Q. The parent is an architecture
+and a sealed inference reference, never an FT initialization. Choose Q from
+locked VAL only when mean5 or instant2-5 MAE improves by >=0.05 pp and
+neither, first or standard single deteriorates by >0.05. Otherwise use B1.
+
+```bash
+python tools/run_ar_early.py plan --tag ar_early_20261217
+python tools/run_ar_early.py smoke --tag ar_early_20261217
+python tools/run_ar_early.py run --tag ar_early_20261217
+```
+
+Every patient still contributes one real sequence. For 32/48 use two/three
+L16 descriptors with relative positions starting at zero, no padding or
+new parameters. TRAIN: 1/8 of each early absolute error + 3/4 of the mean
+of mature absolute errors. Select using val_loss = val_selection_score:
+1/8 of each early MAE + 3/4 MAE of the mature mean, NOT val_mae_pp alone.
+At lock, score full prefix populations separately from 128+ matched cohorts.
+Compare to the parent's direct early reads; the predeclared mature cost
+threshold is +0.05 pp. Seconds saved in acquisition (32/FPS) do not measure
+the time saved by computation. For plotting follow-ups use --arm and
+--parent pointing to the verified B1 result directory.

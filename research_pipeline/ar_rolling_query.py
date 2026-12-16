@@ -26,15 +26,15 @@ class QueryTask(TemporalTask):
         if state.shape!=(len(cache),1,384):
             raise ValueError('Expected updated global S_t')
         z = cache.repeat_interleave(2,1) if projected else self.head.project(cache)
-        if z.shape[1:]!=(64,64):
-            raise ValueError('Expected four L16 C0 segments')
-        key = F.layer_norm(z.reshape(len(z),4,16,64).mean(2),(64,))
+        if z.shape[1] not in (32,48,64) or z.shape[2]!=64:
+            raise ValueError('Expected two to four L16 C0 segments')
+        key = F.layer_norm(z.reshape(len(z),-1,16,64).mean(2),(64,))
         q = self.query(F.layer_norm(state[:,0],(384,)))
         delta = (q[:,None,:]*key).sum(-1)/8.
-        x = self.head.norm(z+flat_sinusoid(64,64).to(z))
+        x = self.head.norm(z+flat_sinusoid(64,z.shape[1]).to(z))
         score = self.head.score(x)+delta.repeat_interleave(16,1).unsqueeze(-1)
         weights = score.softmax(1)
-        if self.audit is not None and record_end is not None:
+        if self.audit is not None and record_end is not None and record_end>=64:
             mass = weights.detach().reshape(len(z),4,16).float().sum(-1)
             self.audit.setdefault(record_end,[]).append(torch.cat([mass,delta.detach().float()],1).cpu())
         return self.head.regress((x*weights).sum(1)).squeeze(-1)

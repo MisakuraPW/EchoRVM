@@ -39,13 +39,13 @@ def frames(c, start, n, aug=None, seed=0):
     return _prepare_video(x, None, aug, seed)[0]
 
 
-def trajectory(net, x, independent=False, clock=None):
-    """Each call starts empty; one read per completed clip after the fourth."""
+def trajectory(net, x, independent=False, clock=None, *, early=False):
+    """Each call starts empty. E1 additionally reads at 32 and 48 real frames."""
     fifo, indices = deque(maxlen=4), deque(maxlen=4)
     state = None
     out = []
     b = net.backbone
-    if x.shape[1] < 64 or x.shape[1] % 16:
+    if x.shape[1] < (32 if early else 64) or x.shape[1] % 16:
         raise ValueError('Expected complete L16 segments')
     if clock is not None:
         torch.cuda.synchronize()
@@ -62,8 +62,8 @@ def trajectory(net, x, independent=False, clock=None):
             del step
         fifo.append(desc)
         indices.append(end-16)
-        if end >= 64:
-            assert list(indices) == list(range(end-64,end,16))
+        if end >= (32 if early else 64):
+            assert list(indices) == list(range(max(end-64,0),end,16))
             cache = torch.cat(list(fifo),1)
             if hasattr(net,'read_fifo'):
                 if independent:

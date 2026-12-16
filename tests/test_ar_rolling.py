@@ -9,6 +9,8 @@ from research_pipeline.ar_rolling_query import QueryTask
 from tools.run_ar_rolling import trajectory,compare
 from tools.probe_ar_compact_cache import run_stream
 from tools.ar_rolling_stats import compare_rows,paired
+from tools.run_ar_early import choose_parent
+from research_pipeline.ar_early import Early
 
 
 class Small(nn.Module):
@@ -103,6 +105,49 @@ class Tests(unittest.TestCase):
         self.assertAlmostEqual(table['cancellation5']['delta'],.8)
         with self.assertRaises(ValueError):
             compare_rows([row],[dict(row,case='b')])
+
+    def test_early(self):
+        self.net.exit_name,self.net.mode = 'final','finetune'
+        query = QueryTask(self.net)
+        with torch.no_grad():
+            query.query.weight.normal_(0,.015)
+        for net in (self.net,query):
+            x = self.x.clone().requires_grad_()
+            calls = []
+            handle = net.head.project.register_forward_pre_hook(lambda m,args:calls.append(args[0].size(1)))
+            y = trajectory(net,x,early=True)
+            handle.remove()
+            self.assertEqual(calls,[32,48,64,64,64,64,64])
+            torch.testing.assert_close(y[:,2:],trajectory(net,x))
+            for t in (32,48):
+                torch.testing.assert_close(y[:,:t//16-1],trajectory(net,x[:,:t],early=True))
+                grad = torch.autograd.grad(y[:,t//16-2].sum(),x,retain_graph=True)[0]
+                self.assertEqual(grad[:,t:].count_nonzero().item(),0)
+                self.assertGreater(grad[:,:16].norm().item(),0)
+            rows = [dict(video=x[0,:64],target=torch.tensor(33.)),dict(video=x[1],target=torch.tensor(80.))]
+            err = (y-y.new_tensor([[33.],[80.]])).abs()
+            expected = .25*err[:,:2].mean()+.375*(err[0,2]+err[1,2:].mean())
+            torch.testing.assert_close(streaming_loss(net,rows,early=True),expected)
+            with self.assertRaises(ValueError):
+                trajectory(net,x[:,:16],early=True)
+
+    def test_score(self):
+        exp = Early(self.net,None,None,'ef',{})
+        row = dict(patient='x',prediction=61.,target=60.)
+        row.update({f'read{k}':62. for k in range(32,129,16)})
+        score,metrics,_ = exp.reduce_evaluation([row])
+        self.assertAlmostEqual(score,1.25)
+        self.assertEqual(metrics['instant_2_5'],2.)
+        self.assertEqual(metrics['mae_pp'],1.)
+
+    def test_parent_gate(self):
+        def report(k,five=4.,updates=4.,first=4.,single=4.):
+            vals = dict(mae_first_five=five,mae_instant_2_5=updates,mae_by_read=[first])
+            return {k:{'128':{'continuous':vals}},'standard':{'single':{k:{'mae_pp':single}}}}
+        for expected,args in [('B1',{}),('B2Q',dict(five=3.95,first=4.05)),
+                              ('B2Q',dict(updates=3.94)),('B1',dict(five=3.92,single=4.051)),
+                              ('B1',dict(five=3.93,updates=4.06))]:
+            self.assertEqual(choose_parent(report('B1'),report('B2Q',**args))['parent'],expected)
 
 
 if __name__=='__main__':

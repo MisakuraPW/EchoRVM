@@ -109,9 +109,14 @@ def draw(source,arm='B1',parent=None):
     fig,axes = plt.subplots(1,3,figsize=(12,3.6),layout='constrained')
     epochs = [int(r['epoch']) for r in hist]
     val = np.array([float(r['val_mae_pp']) for r in hist])
-    i = val.argmin()
+    early = arm=='E1'
+    score = np.array([float(r['val_selection_score']) for r in hist]) if early else val
+    i = score.argmin()
     axes[0].plot(epochs,val,'o-',ms=3,color='#007979',label=arm+' five-read mean')
     axes[0].plot(epochs,[float(r['val_mae_128']) for r in hist],'s--',ms=3,color='#B95019',label=arm+' last')
+    if early:
+        axes[0].plot(epochs,score,'^-',ms=3,color='#4C597B',label='Selection score')
+        axes[0].plot(epochs,[float(r['val_mae_32']) for r in hist],'d:',ms=3,color='#922A59',label='32 frames')
     axes[0].axvline(epochs[i],color='black',lw=.8)
     axes[0].set(xlabel='Epoch',ylabel='VAL MAE (pp)',title=f'Best through epoch {epochs[-1]}: {epochs[i]}')
     axes[0].legend(frameon=False,fontsize=9)
@@ -120,16 +125,42 @@ def draw(source,arm='B1',parent=None):
     for ax,key in zip(axes[1:],('mae','bias')):
         ax.plot(ends,[sub[f'read_{t}_{key}']['left'] for t in ends],'s--',color='#565D70',label='FT21 FP32')
         ax.plot(ends,[float(hist[i][f'val_{key}_{t}']) for t in ends],'o-',color='#007979',label=arm+' BF16')
+        if early:
+            ends_extended = [32,48]+ends
+            ax.plot(ends_extended[:3],[float(hist[i][f'val_{key}_{t}']) for t in ends_extended[:3]],'o-',color='#007979')
+            ax.set_xticks(ends_extended)
         ax.set(xticks=ends,xlabel='Real frames received',ylabel=key.upper()+' (pp)',title='Continuous / VAL n=1,131')
         ax.legend(frameon=False,fontsize=9)
     fig.suptitle('Development only   |   provisional precision mismatch until locked FP32 replay')
     save(fig,dest/(arm+'_progress.png'))
+    if early:
+        for split in ('val','test'):
+            path = source/'rolling'/split/'E1/prefix_pairs.csv'
+            if not path.exists():
+                continue
+            with path.open(encoding='utf-8-sig') as f:
+                points = [r for r in csv.DictReader(f) if r['measure']=='mae' and r['group']=='all']
+            fig,axes = plt.subplots(1,2,figsize=(8,3.7),layout='constrained')
+            t = [int(r['end']) for r in points]
+            values = lambda k: [float(r[k]) for r in points]
+            axes[0].plot(t,values('parent'),'s--',color='#565D70',label='Parent, direct prefix')
+            axes[0].plot(t,values('E1'),'o-',color='#007979',label='E1')
+            axes[0].legend(frameon=False)
+            axes[0].set_ylabel('EF MAE (pp)')
+            axes[1].axhline(0,color='#333333',lw=.8)
+            axes[1].vlines(t,values('lo'),values('hi'),lw=2,color='#3F7E84')
+            axes[1].scatter(t,values('delta'),color='#005D63')
+            axes[1].set_ylabel('E1 minus parent (pp)')
+            for ax in axes:
+                ax.set(xticks=t,xlabel='Real frames received')
+            fig.suptitle(f"Prefix EF  /  {split.upper()}  /  n = {points[0]['n']}   |   paired 95% bootstrap intervals")
+            save(fig,dest/('E1_'+split+'_prefix.png'))
 
 
 if __name__=='__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('result',type=Path)
-    p.add_argument('--arm',choices=['B1','B2','B2Q'],default='B1')
+    p.add_argument('--arm',choices=['B1','B2','B2Q','E1'],default='B1')
     p.add_argument('--parent',type=Path)
     args = p.parse_args()
     draw(args.result,args.arm,args.parent)

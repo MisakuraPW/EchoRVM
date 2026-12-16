@@ -34,7 +34,7 @@ def gate(report):
                 launch=choice is not None,choice=choice,split='val')
 
 
-def score_standard(net,base,data,starts,dest,arm):
+def score_standard(net,base,data,starts,dest,arm,reference='B1'):
     if not verify_done(base):
         raise ValueError('Missing original standard results')
     if verify_done(dest):
@@ -59,11 +59,11 @@ def score_standard(net,base,data,starts,dest,arm):
             row[arm] = pred[(r['patient'],r['start'])]
         csv_rows(dest/(name+'.csv'),rows)
         errors,info = {},{}
-        for k in ('AR','B1',arm):
+        for k in dict.fromkeys(('AR','B1',reference,arm)):
             info[k],patients = summarize([dict(patient=r['case'],target=float(r['target']),
                                               prediction=float(r[k])) for r in rows],'ef')
             errors[k] = np.array([r['absolute_error'] for r in patients])
-        for k in ('AR','B1'):
+        for k in ('AR',reference):
             info[arm+'_minus_'+k+'_mae_ci'] = paired(errors[arm],errors[k])[0,2:].tolist()
         result[name] = info
     write_json(dest/'metrics.json',result)
