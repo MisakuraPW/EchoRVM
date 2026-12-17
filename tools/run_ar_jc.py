@@ -34,7 +34,7 @@ def plan(tag,smoke):
     ref = read(ja.JE/'TEST_LOCK.json')
     if ref['parent']!=p['sha256'] or not read(ja.JE/'decision.json')['candidate']['JE']:
         raise ValueError('Not the approved JE base')
-    protocol = dict(parent=p['sha256'],reference=ref,smoke=smoke,tolerance=LIMIT,
+    protocol = dict(parent=p['sha256'],sha256=p['sha256'],reference=ref,smoke=smoke,tolerance=LIMIT,
         code=[file_hash(k) for k in (__file__,jc.__file__,je.__file__)],
         previous_seal=file_hash(ja.JE/'DONE.json'),JA_compatible=read(JA/'decision.json')['candidate'],
         scope='locked JE only, FP32 no refitting; compare all mature reads through final complete L16',
