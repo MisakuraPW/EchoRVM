@@ -380,6 +380,8 @@ def endpoint(net,heads,cases,runtime,folder,dest,split,protocol,locks):
     data = Prefix(cases,256)
     target = np.array([float(c['ef']) for c in cases])
     outputs = {k:np.full((len(data),13),np.nan) for k in heads}
+    shares = ({k:np.full((len(data),13),np.nan) for k in ('JE','JA')}
+              if split=='val' and 'JA' in heads else {})
     order = list(batches(data.lengths,runtime['batch']))
     loader = torch.utils.data.DataLoader(data,batch_sampler=order,num_workers=2,prefetch_factor=1)
     start,count = time.perf_counter(),0
@@ -391,9 +393,12 @@ def endpoint(net,heads,cases,runtime,folder,dest,split,protocol,locks):
             state = out['final_state']
             desc = out['frame_outputs'].mean(2)
             for k,stream in streams.items():
-                value = stream.push(desc)
+                trace = [] if k in shares else None
+                value = stream.push(desc,shares=trace)
                 if i>=3:
                     outputs[k][idx,i-3] = value.cpu().numpy()
+                    if trace is not None:
+                        shares[k][idx,i-3] = trace[0].cpu().numpy()
         count += len(idx)
         if j%16==0 or count==len(data):
             print(split,count,len(data),round(time.perf_counter()-start,1),'s',flush=True)
@@ -410,11 +415,15 @@ def endpoint(net,heads,cases,runtime,folder,dest,split,protocol,locks):
     if abs(primary['M']['parent']-ref['instant'])>.001:
         raise ValueError('Wrong parent replay')
     if split=='val':
+        for a in shares.values():
+            if not np.array_equal(np.isfinite(a),valid) or np.any(a[:,0]!=0) or not ((a[valid]>=0)&(a[valid]<=1)).all():
+                raise ValueError('Invalid attention fractions')
         for arm in locks:
             if abs(primary['M'][arm]-locks[arm]['M'])>.001:
                 raise ValueError('Locked C0 replay mismatch')
         csv_rows(dest/'val_reads.csv',[dict(case=opaque(cases[i]['patient']),target=target[i],
-            nframes=cases[i]['frames'],end=64+16*j,**{k:y[i,j] for k,y in outputs.items()})
+            nframes=cases[i]['frames'],end=64+16*j,**{k:y[i,j] for k,y in outputs.items()},
+            **{k+'_history_share':v[i,j] for k,v in shares.items()})
             for i,j in zip(*valid.nonzero())])
     reads = {}
     for j in range(13):

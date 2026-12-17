@@ -73,3 +73,16 @@ class JATests(unittest.TestCase):
         h,mass = je.merge(torch.ones(1,16,1),torch.full((1,16,1),-2000.),old)
         self.assertTrue(torch.isfinite(mass).all())
         self.assertEqual(h.item(),7.)
+
+    def test_constant_mass_before_retiring(self):
+        with torch.no_grad():
+            self.head.score.weight.zero_()
+            for retain in (True,'all'):
+                stream = je.Online(self.head,retain)
+                values = []
+                for _ in range(16):
+                    stream.push(torch.randn(2,16,384,dtype=torch.double),shares=values)
+                self.assertEqual(len(values),13)
+                for n,v in enumerate(values):
+                    expected = n/(n+4) if retain=='all' else (.2 if n else 0.)
+                    torch.testing.assert_close(v,torch.full_like(v,expected))

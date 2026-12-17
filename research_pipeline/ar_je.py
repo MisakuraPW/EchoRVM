@@ -31,10 +31,18 @@ def merge(x, a, old=None, *, balance=False):
     return h,log_z
 
 
-def read(head, desc, history, retain):
+def read(head, desc, history, retain, *, shares=None):
     if not retain:
         return head(desc,0)*100,None
     x,a = scores(head,desc)
+    if shares is not None:
+        # Before retirement: only the mass already outside this read's four slots.
+        with torch.no_grad():
+            if history is None:
+                shares.append(a.new_zeros(len(a)))
+            else:
+                old = history.log_z if retain=='all' else history.log_z-math.log(history.count)
+                shares.append(torch.sigmoid(old-a.logsumexp(1)).flatten())
     # True is JE (average old mass); 'all' is JA (each retired slot keeps its full mass).
     h,_ = merge(x,a,history,balance=retain!='all')
     # Prepare the retiring slot for the NEXT read only. No overlapping window is summed twice.
@@ -50,13 +58,13 @@ class Online:
         self.fifo = deque(maxlen=4)
         self.history = None
 
-    def push(self,clip):
+    def push(self,clip,*,shares=None):
         if clip.shape[1:]!=(16,384):
             raise ValueError('Not a real complete L16')
         self.fifo.append(clip)
         if len(self.fifo)<4:
             return None
-        y,self.history = read(self.head,torch.cat(tuple(self.fifo),1),self.history,self.retain)
+        y,self.history = read(self.head,torch.cat(tuple(self.fifo),1),self.history,self.retain,shares=shares)
         return y
 
 
