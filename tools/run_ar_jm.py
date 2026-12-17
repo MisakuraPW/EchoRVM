@@ -169,18 +169,19 @@ def audit(dense,ef,smoke):
     ref = {(r['case'],int(r['f'])):r for r in table(JF/'val_seg.csv')}
     seg_errors = []
     for r in dense:
-        key = opaque(r['patient']),r['source_frame']
+        key = opaque(r['patient']),int(str(r['source_frame']))
         old = ref.pop(key)
-        if (int(old['t']),int(old['nframes']))!=(r['target_pixels'],r['nframes']):
+        if (int(old['t']),int(old['nframes']))!=(int(str(r['target_pixels'])),int(str(r['nframes']))):
             raise ValueError('Changed target geometry')
-        seg_errors.append(int(old['JF_tp'])!=r['intersection'] or int(old['JF_p'])!=r['predicted_pixels'])
+        seg_errors.append(int(old['JF_tp'])!=int(str(r['intersection'])) or
+                          int(old['JF_p'])!=int(str(r['predicted_pixels'])))
     prior = {(r['case'],int(r['end'])):r for r in table(jv.JC/'val_reads.csv')}
     drift = []
     for r in ef:
-        old = prior.pop((r['case'],r['end']))
-        if abs(float(old['target'])-r['target'])>1e-5:
+        old = prior.pop((r['case'],int(str(r['end']))))
+        if not np.isclose(float(old['target']),float(r['target']),atol=1e-5,rtol=0):
             raise ValueError('Changed target EF')
-        drift.append(abs(float(old['official'])-r['JM']))
+        drift.append(abs(float(old['official'])-float(r['JM'])))
     if (not smoke and (prior or ref)) or any(seg_errors) or not np.isfinite(drift).all() or max(drift)>jc.LIMIT:
         raise ValueError(('VAL archive mismatch',sum(seg_errors),max(drift)))
     return dict(mask_counts_checked=len(seg_errors),different_tp_or_area=sum(seg_errors),
