@@ -134,14 +134,14 @@ def prediction(model, net, cache):
     return model(net.ef.regress,cache['h'],cache['g'])
 
 
-def replay(cases, cache, folder, source):
+def replay(cases, cache, folder, source, smoke=False):
     path = folder/'val_ef.csv'
     if file_hash(path) != read(folder/'DONE.json')[path.name]:
         raise ValueError('Unsealed parent VAL rows')
     with path.open(encoding='utf-8-sig') as f:
         lookup = {r['case']:r for r in csv.DictReader(f)}
     ids = [opaque(c['patient']) for c in cases if real_length(c)==128]
-    if len(ids)!=1131 or set(ids)!=set(lookup):
+    if not ids or not set(ids)<=set(lookup) or (not smoke and (len(ids)!=1131 or set(ids)!=set(lookup))):
         raise ValueError('Mismatch in parent cases')
     reference = np.array([[float(lookup[k][f'{source}_{t}']) for t in range(64,129,16)] for k in ids])
     labels = np.array([float(lookup[k]['target']) for k in ids])
@@ -341,16 +341,16 @@ def main():
             if delta>.0001:
                 raise ValueError('Zero initialization mismatch')
         write_json(dest/'baseline.json',dict(max_difference=delta,train_n=len(tr),
-                   parent_replay=None if smoke else replay(va,val,folder,protocol['source']),
+                   parent_replay=replay(va,val,folder,protocol['source'],smoke),
                    train_reads=int(train['valid'].sum()),mu=float(model.mu),sigma=float(model.sigma),
                    val=metrics(val['base'],val)))
         best = fit(net,model,train,val,dest,ckpt,protocol)
         if signature(net)!=protocol['frozen'] or any(p.grad is not None for p in net.parameters()):
             raise ValueError('Frozen path changed')
-        replay = check(net,model,x)
+        audit = check(net,model,x)
         timing = benchmark(net,model,x)
         timing['archived_two_ms'] = read(folder/'timing.json')['two']['all_ms']
-        write_json(dest/'timing.json',dict(**timing,**replay))
+        write_json(dest/'timing.json',dict(**timing,**audit))
         names = ['protocol.json','runtime.json','timing.json','metrics.csv','baseline.json']
         if smoke:
             mark_done(dest,names)

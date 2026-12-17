@@ -21,6 +21,11 @@ class Tiny(nn.Module):
 
 
 class TestJG(unittest.TestCase):
+    def test_replay_is_callable_in_main(self):
+        from tools import run_ar_jg
+        self.assertNotIn('replay',run_ar_jg.main.__code__.co_varnames)
+        self.assertTrue(callable(run_ar_jg.replay))
+
     def test_population(self):
         g = torch.tensor([[.2,0,0],[.4,.7,.1]])
         valid = g > 0
