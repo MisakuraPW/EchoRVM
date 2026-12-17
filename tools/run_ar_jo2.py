@@ -5,8 +5,10 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import numpy as np
 import torch
 
+from research_pipeline.engine import csv_rows
 from research_pipeline.artifacts import file_hash, mark_done, verify_done, write_json, run_lock
 from research_pipeline.config import safe_name
 from tools import run_ar_jo as jo
