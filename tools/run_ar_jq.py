@@ -145,7 +145,7 @@ def evaluate(net,head,data,anchor,dest,split,selected,smoke):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=['plan','smoke','run'])
+    parser.add_argument('action',choices=['plan','smoke','run','finish'])
     parser.add_argument('--tag',type=safe_name,required=True)
     args = parser.parse_args()
     smoke = args.action=='smoke'
@@ -169,8 +169,21 @@ def main():
         if ('test' in manifest or len({c['patient'] for c in tr+va})!=len(tr)+len(va) or
                 p['frozen']!=source['frozen'] or p['manifest']!=source['manifest']):
             raise ValueError('Not the original JE data and source')
-        lock_selection(dest/'protocol.json',p)
         lock = dest/'TEST_LOCK.json'
+        finish = args.action=='finish'
+        if finish:
+            # 195040c locked the head and timings, but looked up anchor in the
+            # trainer protocol rather than the joint stage before scoring.
+            original = read(dest/'protocol.json')
+            if (not lock.is_file() or not (dest/'timing.json').is_file()
+                    or original['code'][0]!='646c067978ef012f9699fa5b28b423e7ded2fbaa7c59f70a8f2c36b8914214d1'
+                    or original!=dict(p,code=[original['code'][0],*p['code'][1:]])
+                    or read(lock)['JM']!=p['JM']):
+                raise ValueError('Not the locked pre-evaluation JQ build')
+            lock_selection(dest/'evaluation.json',dict(code=p['code'],anchor=cfg['stages'][0]['anchor'],
+                           original=file_hash(dest/'protocol.json'),lock=file_hash(lock)))
+        else:
+            lock_selection(dest/'protocol.json',p)
         if lock.exists():
             selected = read(lock)['JQ']
             if file_hash(ckpt/'JQ.pt')!=selected['sha256']:
@@ -185,8 +198,11 @@ def main():
         stream = ar_jm.load(bundle,'cuda')
         frozen = je.signature(stream)
         x = jm.frames(next(c for c in manifest['train'] if c['frames']>=192),0,192)[None].cuda()
-        write_json(dest/'mirror.json',mirror(stream,head,x))
+        if not finish:
+            write_json(dest/'mirror.json',mirror(stream,head,x))
         names = ['protocol.json','baseline.json','mirror.json','runtime.json','JQ.csv']
+        if finish:
+            names.append('evaluation.json')
         if not smoke:
             lock_selection(lock,dict(JM=p['JM'],JQ=selected))
             if not (dest/'timing.json').exists():
@@ -197,7 +213,7 @@ def main():
             for split in ('val','test'):
                 if not (dest/(split+'.json')).exists():
                     data = exp.val if split=='val' else jm.heldout(cfg,exp)
-                    evaluate(stream,head,data,p['anchor'],dest,split,selected,False)
+                    evaluate(stream,head,data,cfg['stages'][0]['anchor'],dest,split,selected,False)
             names += ['timing.json','TEST_LOCK.json','val.json','test.json','decision.json','val_ef.csv','val_seg.csv']
         if frozen!=je.signature(stream):
             raise ValueError('Deployment drift')
