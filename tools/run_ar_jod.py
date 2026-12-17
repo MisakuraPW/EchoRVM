@@ -174,6 +174,10 @@ def endpoints(net,path,exp,cfg,templates,x,before,dest,export,protocol,best):
             S0_reference=dict(patient=s0['reference'],global_dice=s0['global_reference'])))
 
 
+def cache_views(net,views,name):
+    return prior.extract(net,views,device=str(next(net.parameters()).device),name=name)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action',choices=['plan','smoke','run'])
@@ -221,11 +225,11 @@ def main():
         else:
             if torch.cuda.mem_get_info()[0]<=20*prior.GIB:
                 raise MemoryError('Need >20 GiB free on this dedicated GPU for JD caches and decoder')
-            dev,dev_info = prior.extract(net,[val],'VAL','cuda')
+            dev,dev_info = cache_views(net,[val],'VAL')
             initial = jd.validate(net.seg,dev)
             if not smoke and abs(initial['dice']-protocol['options'][protocol['source']]['D'])>1e-5:
                 raise ValueError('Parent VAL replay drift')
-            train,train_info = prior.extract(net,tr,'TRAIN','cuda')
+            train,train_info = cache_views(net,tr,'TRAIN')
             if not smoke and train_info['views']!=read(REF/'cache.json')['train']['views']:
                 raise ValueError('Views changed')
             write_json(dest/'cache.json',dict(train=train_info,val=dev_info,initial=initial))

@@ -4,6 +4,22 @@ from tools.run_ar_jod import accept, choose, identical, relabel
 
 
 class JODTests(unittest.TestCase):
+    def test_cache_device(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        import torch
+        from tools.run_ar_jod import cache_views
+        class Data(list):
+            records = ['case']
+        net = torch.nn.Module()
+        net.backbone = torch.nn.Linear(1,1)
+        sample = dict(video=torch.zeros(16,1),mask=torch.zeros(2,112,112),pad=0)
+        with patch('torch.utils.data.DataLoader',return_value=[[sample]]), patch(
+                'research_pipeline.ar_jd.TokenReader.forward',return_value=torch.zeros(1,2,196,384)):
+            (tokens,_),info = cache_views(net,[Data([sample])],'VAL')
+        self.assertEqual(tokens.shape,(1,1,2,196,384))
+        self.assertEqual(info['device'],'cpu')
+
     def test_val_only_gate(self):
         anchor = dict(instant=3.77)
         js1 = dict(instant=3.76,joint_score=2.04)
