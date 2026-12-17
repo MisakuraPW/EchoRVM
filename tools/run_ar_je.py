@@ -30,6 +30,10 @@ ARMS = ('JT','JE')
 SYSTEMS = ('parent','cumulative',*ARMS)
 
 
+def retention(arm):
+    return {'parent':False,'JT':False,'JE':True,'JA':'all'}[arm]
+
+
 def choose(jd,candidate,anchor):
     if candidate and (candidate['same'] and candidate['M']<=anchor['instant']+.05
                       and candidate['shared']<candidate['two'] and candidate['J']<jd['J']):
@@ -199,7 +203,7 @@ def fit(net,tr,val,arm,dest,ckpt,protocol):
         head.load_state_dict(saved['head'])
         opt.load_state_dict(saved['opt'])
         history,best,bad = saved['history'],saved['best'],saved['bad']
-    retain = arm=='JE'
+    retain = retention(arm)
     n = len(tr['lengths'])
     y = val['target'].cpu().numpy()
     for epoch in range(len(history)+1,(1 if protocol['smoke'] else 16)+1):
@@ -296,7 +300,7 @@ def measure(net,heads,x):
         if not torch.equal(masks,z):
             raise ValueError('Original dense replay mismatch')
     for arm,head in heads.items():
-        retain = arm=='JE'
+        retain = retention(arm)
         actual,y = dense(net,head,retain,x,True)
         if not torch.equal(actual,masks):
             raise ValueError('Dense segmentation mismatch')
@@ -315,6 +319,8 @@ def measure(net,heads,x):
         result[arm] = dict(summarize_times(times,live),dense_equal_frames=len(masks))
     if result['JE']['live_bytes'][-1]-result['parent']['live_bytes'][-1]!=260:
         raise ValueError('Unexpected storage retained')
+    if 'JA' in result and result['JA']['live_bytes']!=result['JE']['live_bytes']:
+        raise ValueError('JA should not grow the cache')
     return result
 
 
@@ -358,6 +364,8 @@ def groups(outputs,target,limit,contrasts=None):
         item = {metric:{k:float(v[metric].mean()) for k,v in d.items()} for metric in keys}
         if contrasts is None:
             contrasts = [('cumulative','parent'),('JT','parent'),('JE','parent'),('JE','JT'),('JE','cumulative')]
+            if 'JA' in outputs:
+                contrasts.extend(('JA',k) for k in SYSTEMS)
         def matrix(i):
             return np.column_stack([d[pair[i]][metric] for pair in contrasts for metric in keys])
         ci = paired(matrix(0),matrix(1)).reshape(len(contrasts),len(keys),5)
@@ -376,7 +384,7 @@ def endpoint(net,heads,cases,runtime,folder,dest,split,protocol,locks):
     loader = torch.utils.data.DataLoader(data,batch_sampler=order,num_workers=2,prefetch_factor=1)
     start,count = time.perf_counter(),0
     for j,(idx,x) in enumerate(zip(order,loader,strict=True)):
-        streams = {k:je.Online(h,k=='JE') for k,h in heads.items()}
+        streams = {k:je.Online(h,retention(k)) for k,h in heads.items()}
         state = None
         for i,clip in enumerate(x.cuda().split(16,1)):
             out = net.backbone.stream_clip(clip,state)
@@ -402,7 +410,7 @@ def endpoint(net,heads,cases,runtime,folder,dest,split,protocol,locks):
     if abs(primary['M']['parent']-ref['instant'])>.001:
         raise ValueError('Wrong parent replay')
     if split=='val':
-        for arm in ARMS:
+        for arm in locks:
             if abs(primary['M'][arm]-locks[arm]['M'])>.001:
                 raise ValueError('Locked C0 replay mismatch')
         csv_rows(dest/'val_reads.csv',[dict(case=opaque(cases[i]['patient']),target=target[i],

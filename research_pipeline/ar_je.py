@@ -35,7 +35,8 @@ def read(head, desc, history, retain):
     if not retain:
         return head(desc,0)*100,None
     x,a = scores(head,desc)
-    h,_ = merge(x,a,history,balance=True)
+    # True is JE (average old mass); 'all' is JA (each retired slot keeps its full mass).
+    h,_ = merge(x,a,history,balance=retain!='all')
     # Prepare the retiring slot for the NEXT read only. No overlapping window is summed twice.
     mean,mass = merge(x[:,:16],a[:,:16],history)
     pending = History(mean,mass,1 if history is None else history.count+1)

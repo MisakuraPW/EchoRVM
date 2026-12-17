@@ -18,7 +18,9 @@ def main():
     val = load('val.json')['prefix_cohorts']
     fig,ax = plt.subplots(2,2,figsize=(11,7),layout='constrained')
     colors = dict(parent='#50565a',cumulative='#a8731b',JT='#086d7f',JE='#b23946')
-    for arm in ('JT','JE'):
+    if 'JA' in lock:
+        colors['JA'] = '#603887'
+    for arm in (('JA',) if 'JA' in lock else ('JT','JE')):
         with (d/(arm+'.csv')).open(encoding='utf-8-sig') as f:
             logs = list(csv.DictReader(f))
         epochs = [int(r['epoch']) for r in logs]
@@ -44,7 +46,7 @@ def main():
     if 'unavailable' in timing:
         return
     fig,axes = plt.subplots(3,1,figsize=(10,8),layout='constrained',sharex=True)
-    for k in ('parent','JT','JE'):
+    for k in (k for k in colors if k!='cumulative'):
         row = timing[k]
         ends = row['ends']
         med,upper = zip(*row['step_ms_p50_p95'])
