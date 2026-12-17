@@ -11,6 +11,11 @@ right-padding, and no padded EF read is admissible. The A4 seed stream
 is independent of the shift. Each metrics row includes the start histogram,
 shift and odd counts, patient-order and origin hashes, and exposure totals.
 
+JO-only persistence exception after verifying the JS1 recipe: pin the full
+model state of every completed epoch 1..16 (up to about 1.9 GiB on server).
+Require 14 GiB free for a formal run, including a 10 GiB reserve. Early
+stopping still applies. No averaging or secondary selection is performed.
+
 ```bash
 export OMP_NUM_THREADS=2
 python -u tools/run_ar_jo.py plan --tag ar_jo_20261217

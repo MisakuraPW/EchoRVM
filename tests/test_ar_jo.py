@@ -8,9 +8,27 @@ import torch
 
 from research_pipeline import ar_jo as jo
 from tools.run_ar_jo import perturbation
+from tools import run_ar_jo as runner
 
 
 class TestJO(unittest.TestCase):
+    def test_persistence_only(self):
+        import copy
+        original = dict(training=dict(epochs=16, save_epochs=[], patience=5),
+                        runtime={}, data={}, run={}, stages=[dict(id='JS1')])
+        with patch.object(runner.parent,'plan',side_effect=lambda *a:(copy.deepcopy(original),())), \
+             patch.object(runner,'read',return_value={'config':original}), \
+             patch.object(runner,'validate',side_effect=lambda cfg:cfg):
+            formal,_ = runner.plan('jo',False)
+            smoke,_ = runner.plan('jo',True)
+            self.assertEqual(formal['training'],dict(original['training'],save_epochs=list(range(1,17))))
+            self.assertEqual(smoke['training'],original['training'])
+            changed = copy.deepcopy(original)
+            changed['training']['patience'] = 4
+            with patch.object(runner,'read',return_value={'config':changed}):
+                with self.assertRaises(ValueError):
+                    runner.plan('jo',False)
+
     def test_bounds_and_counts(self):
         for n,ts,ef in [(128,(26,127),True),(78,(),True),(85,(7,84),True),
                         (191,(23,184),True),(11,(5,9),False),(32,(0,26),False)]:

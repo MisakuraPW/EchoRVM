@@ -33,6 +33,9 @@ def plan(tag,smoke):
         original = read(SOURCE/'protocol.json')['config']
         if any(original[k]!=cfg[k] for k in ('training','runtime','data')):
             raise ValueError('A setting besides origin changed')
+        # Persistence only, after validating the complete JS1 recipe.
+        cfg['training']['save_epochs'] = list(range(1,cfg['training']['epochs']+1))
+        print('JO persistence exception: pin each completed epoch; selection remains minimum VAL J',flush=True)
     return validate(cfg),templates
 
 
@@ -240,7 +243,7 @@ def main():
     with run_lock(dest):
         if verify_done(dest) and (smoke or verify_done(aux)):
             return
-        if shutil.disk_usage(ROOT).free<5*1024**3:
+        if shutil.disk_usage(ROOT).free<(5 if smoke else 14)*1024**3:
             raise OSError('Insufficient space')
         lock_selection(dest/'protocol.json',dict(config=cfg,code=file_hash(__file__),adapter=file_hash(jo.__file__),
             weights=[file_hash(path) for path in templates],old_joint=jo.js.OLD,
