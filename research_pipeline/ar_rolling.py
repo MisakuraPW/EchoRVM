@@ -41,7 +41,7 @@ class Sequences(torch.utils.data.Dataset):
                     target=torch.tensor(c['ef'],dtype=torch.float32))
 
 
-def streaming_loss(net, samples, *, early=False):
+def streaming_loss(net, samples, *, early=False, early_weight=.25):
     # Longest first. Each step shrinks to the still-live prefix of the batch;
     # no fake frames, no reset of surviving rows, no detach across the FIFO.
     ordered = sorted(samples,key=lambda s:len(s['video']),reverse=True)
@@ -64,9 +64,9 @@ def streaming_loss(net, samples, *, early=False):
             pred = output.float()*100
             err = (pred-y[:k]).abs()
             if end<64:
-                total = total+.125*err.sum()
+                total = total+(.5*early_weight)*err.sum()
             else:
-                total = total+(.75 if early else 1.)*(err/nr[:k]).sum()
+                total = total+((1.-early_weight) if early else 1.)*(err/nr[:k]).sum()
     return total/len(samples)
 
 

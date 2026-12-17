@@ -69,7 +69,7 @@ def probe(cfg,source,dest):
     row = exp.calibration_samples(1)[0]
     assert torch.equal(row['frame_indices'].diff(),torch.ones(127,dtype=torch.long))
     x = row['video'][None].to(device)
-    opt = torch.optim.AdamW(net.parameters(),lr=1e-5)
+    opt = torch.optim.AdamW(net.parameters(),lr=cfg['training']['lr'])
     exp.loss([row]).backward()
     opt.step()
     opt.zero_grad(set_to_none=True)
@@ -82,7 +82,8 @@ def probe(cfg,source,dest):
         torch.testing.assert_close(trace[:,2:],trajectory(net,x),rtol=0,atol=.0001)
         short = dict(row,video=row['video'][:64])
         e = (trace-row['target'].item()).abs()[0]
-        expected = .25*e[:2].mean()+.75*(e[2]+e[2:].mean())/2
+        w = getattr(exp,'weight',.25)
+        expected = w*e[:2].mean()+(1-w)*(e[2]+e[2:].mean())/2
         torch.testing.assert_close(exp.loss([short,row]),expected,rtol=0,atol=.001)
     x.requires_grad_(True)
     norms = {}
@@ -102,10 +103,10 @@ def probe(cfg,source,dest):
         if not all(0<v<float('inf') for v in norms[str(t)].values()):
             raise ValueError(norms)
     write_json(dest/'probe.json',dict(gradients=norms,causality=True,mixed_lengths=True))
-    print('E1 causal smoke',norms,flush=True)
+    print(settings['stage']['id'],'causal smoke',norms,flush=True)
 
 
-def prefix_pairs(rows):
+def prefix_pairs(rows,candidate='E1'):
     result = []
     for group,lo,hi in [('all',-np.inf,np.inf),('under40',-np.inf,40),('40to50',40,50),('50plus',50,np.inf)]:
         cohort = [r for r in rows if lo<=r['target']<hi]
@@ -113,10 +114,10 @@ def prefix_pairs(rows):
             continue
         y = np.array([r['target'] for r in cohort])
         for t in (32,48,64):
-            a,b = [np.array([r[f'{key}_{t}'] for r in cohort])-y for key in ('E1','parent')]
+            a,b = [np.array([r[f'{key}_{t}'] for r in cohort])-y for key in (candidate,'parent')]
             for measure,values in zip(('mae','bias'),paired(np.stack([abs(a),a],1),np.stack([abs(b),b],1))):
                 v,w,d,left,right = values
-                result.append(dict(group=group,n=len(y),end=t,measure=measure,E1=v,parent=w,
+                result.append(dict(group=group,n=len(y),end=t,measure=measure,**{candidate:v},parent=w,
                                    delta=d,lo=left,hi=right))
     return result
 
@@ -126,14 +127,14 @@ def timer(nets,x):
     for i in range(-3,12):
         for k in (list(nets) if i%2 else list(reversed(nets))):
             items = []
-            trajectory(nets[k],x[:1,:64],clock=items,early=k=='E1')
+            trajectory(nets[k],x[:1,:64],clock=items,early=k!='parent')
             if i>=0:
                 clocks[k].append(items[0]['ms'])
-    return {k:dict(first_frames=32 if k=='E1' else 64,p50_p95_ms=np.percentile(v,[50,95]).tolist())
+    return {k:dict(first_frames=32 if k!='parent' else 64,p50_p95_ms=np.percentile(v,[50,95]).tolist())
             for k,v in clocks.items()}
 
 
-def collect(nets,cases,here,reference):
+def collect(nets,cases,here,reference,candidate='E1'):
     if verify_done(here):
         return read(here/'summary.json')
     here.mkdir(parents=True,exist_ok=True)
@@ -149,16 +150,16 @@ def collect(nets,cases,here,reference):
             if not warm:
                 latency = timer(nets,x)
             p = trajectory(nets['parent'],x[:,:64],early=True).tolist()
-            # One true E1 trajectory. Independent W64 reads below are separate comparison observations.
-            a = trajectory(nets['E1'],x,early=True).tolist()
+            # Independent W64 reads below are separate comparison observations.
+            a = trajectory(nets[candidate],x,early=True).tolist()
             if h>=128:
-                b = torch.cat([trajectory(nets['E1'],x[:,s:s+64]) for s in range(0,h-63,16)],1).tolist()
+                b = torch.cat([trajectory(nets[candidate],x[:,s:s+64]) for s in range(0,h-63,16)],1).tolist()
             for j,c in enumerate(batch):
                 key = opaque(c['patient'])
                 common = dict(case=key,target=c['ef'],fps=c['fps'])
                 early = dict(common)
                 for k,t in enumerate((32,48,64)):
-                    early[f'parent_{t}'],early[f'E1_{t}'] = p[j][k],a[j][k]
+                    early[f'parent_{t}'],early[f'{candidate}_{t}'] = p[j][k],a[j][k]
                 warm.append(early)
                 if h>=128:
                     differences.append(abs(float(old[key]['continuous_64'])-p[j][2]))
@@ -179,22 +180,22 @@ def collect(nets,cases,here,reference):
         np.percentile(32/fps,[10,50,90]).tolist() if len(fps) else None,
         timing=latency,first_mature_parent_max_delta=max(differences))
     csv_rows(here/'prefix.csv',warm)
-    csv_rows(here/'prefix_pairs.csv',prefix_pairs(warm))
+    csv_rows(here/'prefix_pairs.csv',prefix_pairs(warm,candidate))
     csv_rows(here/'paired.csv',rows)
     write_json(here/'summary.json',report)
     mark_done(here,['summary.json','prefix.csv','prefix_pairs.csv','paired.csv','progress.json'])
     return report
 
 
-def endpoint(args,cfg,manifest,decision,ref,dest):
+def endpoint(args,cfg,manifest,decision,ref,dest,*,candidate='E1',initial_sha=SSL,extra=None):
     arm = decision['parent']
     tag = args.b1 if arm=='B1' else args.query
     base = ROOT/'result'/tag/'rolling'
     selected = {name:locked_checkpoint(ROOT,t,k) for name,t,k in
-                [('E1',args.tag,'E1'),('parent',tag,arm)]}
-    d,summary,_,req = selected['E1']
+                [(candidate,args.tag,candidate),('parent',tag,arm)]}
+    d,summary,_,req = selected[candidate]
     if req['config']['stage']['early_parent']!=arm or req['config']['training']['monitor']!='val_loss':
-        raise ValueError('Incompatible E1 run')
+        raise ValueError('Incompatible early run')
     with (d/'metrics.csv').open(encoding='utf-8-sig') as f:
         import csv
         records = list(csv.DictReader(f))
@@ -202,7 +203,8 @@ def endpoint(args,cfg,manifest,decision,ref,dest):
         raise ValueError('Selected checkpoint is not the earliest best weighted score')
     stamps = {}
     for name,(directory,s,path,request) in selected.items():
-        if verify_inputs(directory)['source']!=SSL or s.get('smoke') or s.get('synthetic'):
+        expected = initial_sha if name==candidate else SSL
+        if verify_inputs(directory)['source']!=expected or s.get('smoke') or s.get('synthetic'):
             raise ValueError('Wrong supervised source')
         stamps[name] = file_hash(path)
     parent_lock = read(base/'TEST_LOCK.json')
@@ -220,10 +222,15 @@ def endpoint(args,cfg,manifest,decision,ref,dest):
         if state['epoch']!=s['selected_epoch']:
             raise ValueError('Checkpoint epoch mismatch')
         net.load_state_dict(state['model'],strict=True)
+        if candidate=='E2' and name==candidate:
+            from research_pipeline.ar_early_adapt import bind
+            bind(net,decision['age'])
         nets[name] = net.eval().requires_grad_(False)
     seed = cfg['data']['seed']
     dev = {r['patient'] for k in ('train','val') for r in manifest[k]}
     files = ['protocol.json','TEST_LOCK.json','results.json']
+    if candidate=='E2':
+        files.append('matched.json')
     results = {}
     for split,expected in [('val',1279),('test',1267)]:
         if split=='test':
@@ -240,21 +247,23 @@ def endpoint(args,cfg,manifest,decision,ref,dest):
         if not verify_done(e0):
             raise ValueError('Incomplete E0')
         starts = locked_windows(e0,data)
-        here = dest/split/'E1'
+        here = dest/split/candidate
         prior = base/split/arm
         with torch.inference_mode():
-            prefix = collect(nets,cases,here,prior)
-            standard = score_standard(nets['E1'],base/split/'standard',data,starts,dest/split/'standard','E1',arm)
+            prefix = collect(nets,cases,here,prior,candidate)
+            standard = score_standard(nets[candidate],base/split/'standard',data,starts,dest/split/'standard',candidate,arm)
         result = dict(parent=arm,prefix=prefix,standard=standard,
                       rolling=rolling_metrics(here,[c for c in cases if c['frames']>=128]))
         x = read_table(here)
-        for label,rows,mode in [('E1_minus_parent_continuous',read_table(prior),'continuous'),
-                               ('E1_continuous_minus_reset',x,'reset')]:
+        for label,rows,mode in [(candidate+'_minus_parent_continuous',read_table(prior),'continuous'),
+                               (candidate+'_continuous_minus_reset',x,'reset')]:
             csv_rows(dest/split/(label+'.csv'),compare_rows(x,rows,'continuous',mode))
             files.append(f'{split}/{label}.csv')
+        if extra is not None:
+            files.extend(extra(split,result,here))
         results[split] = result
         write_json(dest/split/'summary.json',result)
-        files.extend([f'{split}/summary.json',f'{split}/E1/DONE.json',f'{split}/standard/DONE.json'])
+        files.extend([f'{split}/summary.json',f'{split}/{candidate}/DONE.json',f'{split}/standard/DONE.json'])
     write_json(dest/'results.json',results)
     mark_done(dest,files)
 
