@@ -1,0 +1,131 @@
+"""JM: one causal encoder for JF contours and the projected, balanced JE readout."""
+import torch
+from torch import nn
+
+from models.forward_temporal_mae import ForwardTemporalMAE
+from models.downstream import ViTPatchSegDecoder
+from models.ef_readout import TemporalEFReadout
+from .ar_joint import Joint
+from .ar_jc import Stream,positions
+from .ar_jf import Refiner
+
+
+VERSION = 'JM.JOD-JE-JF.projected.v1'
+
+
+def prune(backbone):
+    # Never invoked by the downstream streaming path.
+    for key in list(backbone._modules)+list(backbone._parameters)+list(backbone._buffers):
+        if key.startswith(('decoder','memory_fusion','memory_to_decoder','mask_token')):
+            setattr(backbone,key,None)
+
+
+def load(path,device='cpu'):
+    saved = torch.load(path,map_location='cpu',weights_only=True)
+    if saved['version']!=VERSION:
+        raise ValueError('Unknown stream bundle')
+    backbone = ForwardTemporalMAE(**saved['config'])
+    prune(backbone)
+    seg = ViTPatchSegDecoder(384,2,14,8,192,4,3)
+    for layer in seg.modules():
+        if isinstance(layer,nn.LayerNorm):
+            layer.eps = saved['seg_eps']
+    pos = seg.pos_embed
+    del seg.pos_embed
+    seg.pos_embed = nn.Parameter(pos)
+    net = Joint(backbone,TemporalEFReadout(384),seg)
+    net.refiner = Refiner()
+    net.load_state_dict(saved['model'],strict=True)
+    return net.eval().requires_grad_(False).to(device)
+
+
+class Live:
+    """One batch of concurrent videos. Use reset at the start of each new batch."""
+    def __init__(self,model):
+        if any(m.training for m in model.modules()):
+            raise ValueError('Frozen evaluation model required')
+        self.model = model
+        self.reader = Stream(model.ef,'projected',positions(model.ef))
+        self.reset()
+
+    def reset(self):
+        self.reader.reset()
+        self.state = None
+        self.closed = False
+        self.steps = 0
+
+    def storage(self):
+        return self.reader.storage(self.state) if self.state is not None else 0
+
+    @torch.no_grad()
+    def encode(self,x,extra=None):
+        if self.closed or x.ndim!=5 or x.shape[1:]!=(16,3,112,112) or x.dtype!=torch.float32:
+            raise ValueError('Expect open stream with FP32 [B,16,3,112,112]')
+        if self.state is not None and len(x)!=len(self.state):
+            raise ValueError('Batch membership changed; reset first')
+        out = self.model.backbone.stream_clip(x,self.state)
+        self.state = out['final_state']
+        self.steps += 1
+        logits = self.model.seg(out['features'].flatten(0,1),14)
+        masks = self.model.refiner.dense(x,logits).reshape(len(x),16,112,112)>0
+        if extra is not None:
+            masks = torch.stack([masks,extra.dense(x,logits).reshape_as(masks)>0],2)
+        return masks,out['frame_outputs'][:,::2].mean(2)
+
+    @torch.no_grad()
+    def push(self,x):
+        masks,desc = self.encode(x)
+        return masks,self.reader.push(desc)
+
+    @torch.no_grad()
+    def flush(self,tail):
+        n = tail.shape[1]
+        if not 0<n<16:
+            raise ValueError('Only final partial L16 is accepted')
+        x = torch.cat([tail,tail[:,-1:].expand(-1,16-n,-1,-1,-1)],1)
+        masks,_ = self.encode(x)
+        self.closed = True
+        return masks[:,:n].clone(),None
+
+
+@torch.no_grad()
+def packed(model,samples,extra=None):
+    """Match JF batching exactly; EF cohort can shrink independently of segmentation."""
+    stream = Live(model)
+    order = sorted(range(len(samples)),key=lambda i:-len(samples[i]['video']))
+    desc_ids = None
+    reads = [[] for _ in samples]
+    maps = {}
+    device = next(model.parameters()).device
+    for start in range(0,len(samples[order[0]]['video']),16):
+        live = [i for i in order if len(samples[i]['video'])>start]
+        if stream.state is not None:
+            stream.state = stream.state[:len(live)]
+        x = torch.stack([samples[i]['video'][start:start+16] for i in live]).to(device)
+        masks,desc = stream.encode(x,extra)
+        # Only complete arrivals enter the EF FIFO; nothing relies on clinical labels.
+        complete = [i for i in live if samples[i]['nframes']>=start+16]
+        if complete:
+            r = stream.reader
+            if desc_ids is not None and complete!=desc_ids:
+                ix = [desc_ids.index(i) for i in complete]
+                r.d = type(r.d)((v[ix] for v in r.d),maxlen=3)
+                if r.h is not None:
+                    r.h = type(r.h)(r.h.mean[ix],r.h.mass[ix])
+            desc_ids = complete
+            value = r.push(desc[[live.index(i) for i in complete]])
+            if value is not None:
+                for i,pred in zip(complete,value,strict=True):
+                    reads[i].append(pred)
+        for row,i in enumerate(live):
+            for t in samples[i]['targets']:
+                if start<=t<start+16:
+                    if t>=samples[i]['nframes']:
+                        raise ValueError('Not a true frame')
+                    maps[i,t] = masks[row,t-start].clone()
+    hard = [maps[i,t] for i,s in enumerate(samples) for t in s['targets']]
+    logits = None
+    if hard:
+        hard = torch.stack(hard).float()
+        logits = torch.stack((1-hard,hard),1 if extra is None else 2)
+    return [torch.stack(v) if v else None for v in reads],logits

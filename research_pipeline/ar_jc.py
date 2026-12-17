@@ -143,9 +143,10 @@ def full_video(predictions,target,lengths,bootstrap,names=('JOD','JE')):
                 else:
                     item[k][metric] = dict(mae=float(abs(z).mean()),bias=float(z.mean()),rmse=float(np.sqrt((z**2).mean())))
             contrasts[k+'_mean_all_minus_last'] = abs(row['mean_all'][keep])-abs(row['last_real'][keep])
-        base,new = names
-        for metric in features[new]:
-            contrasts[new+'_minus_'+base+'_'+metric] = abs(features[new][metric][keep])-abs(features[base][metric][keep])
+        if len(names)==2:
+            base,new = names
+            for metric in features[new]:
+                contrasts[new+'_minus_'+base+'_'+metric] = abs(features[new][metric][keep])-abs(features[base][metric][keep])
         diffs = np.column_stack(list(contrasts.values()))
         intervals = bootstrap(diffs,np.zeros_like(diffs))
         item['paired_mae_delta_lo_hi'] = {k:v[2:].tolist() for k,v in zip(contrasts,intervals)}
