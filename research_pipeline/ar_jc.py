@@ -108,7 +108,7 @@ class Stream:
         return None if out is None else self.head.regress(out.mean).squeeze(-1)*100
 
 
-def full_video(predictions,target,lengths,bootstrap):
+def full_video(predictions,target,lengths,bootstrap,names=('JOD','JE')):
     """Patient-equal summaries; never flatten all available reads across patients."""
     import numpy as np
     lengths = np.asarray(lengths)
@@ -117,7 +117,7 @@ def full_video(predictions,target,lengths,bootstrap):
     if len(counts)!=len(target) or not len(target) or counts.min()<1:
         raise ValueError('No mature EF')
     features = {}
-    for k in ('JOD','JE'):
+    for k in names:
         y = np.asarray(predictions[k],dtype=float)
         valid = np.arange(y.shape[1])[None,:]<counts[:,None]
         if y.shape[1]<counts.max() or not np.array_equal(np.isfinite(y),valid):
@@ -143,8 +143,9 @@ def full_video(predictions,target,lengths,bootstrap):
                 else:
                     item[k][metric] = dict(mae=float(abs(z).mean()),bias=float(z.mean()),rmse=float(np.sqrt((z**2).mean())))
             contrasts[k+'_mean_all_minus_last'] = abs(row['mean_all'][keep])-abs(row['last_real'][keep])
-        for metric in features['JE']:
-            contrasts['JE_minus_JOD_'+metric] = abs(features['JE'][metric][keep])-abs(features['JOD'][metric][keep])
+        base,new = names
+        for metric in features[new]:
+            contrasts[new+'_minus_'+base+'_'+metric] = abs(features[new][metric][keep])-abs(features[base][metric][keep])
         diffs = np.column_stack(list(contrasts.values()))
         intervals = bootstrap(diffs,np.zeros_like(diffs))
         item['paired_mae_delta_lo_hi'] = {k:v[2:].tolist() for k,v in zip(contrasts,intervals)}

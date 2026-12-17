@@ -53,7 +53,7 @@ class Union(NaturalVideos):
                     seg=sum(bool(r[1]) for r in self.records))
 
 
-def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None):
+def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_reader=None):
     """Pack by length. Retirement only drops completed cines at the end of the active batch."""
     if frame_refiner is not None and not dense:
         raise ValueError('Frame correction must process every arrival')
@@ -106,7 +106,9 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None):
                      and samples[i]['ef'] is not None and (dense or start<128)]
             if valid:
                 cache = torch.cat([z[:k] for z in fifo],1)
-                ef = net.ef(cache[[r for r,_ in valid]],0).float()*100
+                desc = cache[[r for r,_ in valid]]
+                ef = (net.ef(desc,0).float()*100 if ef_reader is None else
+                      ef_reader(net.ef,desc,[i for _,i in valid]))
                 for l,(_,i) in enumerate(valid):
                     pred[i].append(ef[l])
     logits = None
