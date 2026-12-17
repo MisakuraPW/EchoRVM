@@ -11,6 +11,7 @@ from .ar_jf import Refiner
 
 
 VERSION = 'JM.JOD-JE-JF.projected.v1'
+FULL_MASS_VERSION = 'JR.JOD-JA-JF.projected.v1'
 
 
 def prune(backbone):
@@ -22,7 +23,7 @@ def prune(backbone):
 
 def load(path,device='cpu'):
     saved = torch.load(path,map_location='cpu',weights_only=True)
-    if saved['version']!=VERSION:
+    if saved['version'] not in (VERSION,FULL_MASS_VERSION):
         raise ValueError('Unknown stream bundle')
     backbone = ForwardTemporalMAE(**saved['config'])
     prune(backbone)
@@ -36,6 +37,7 @@ def load(path,device='cpu'):
     net = Joint(backbone,TemporalEFReadout(384),seg)
     net.refiner = Refiner()
     net.load_state_dict(saved['model'],strict=True)
+    net.ef.full_mass = saved['version']==FULL_MASS_VERSION
     return net.eval().requires_grad_(False).to(device)
 
 
@@ -45,7 +47,8 @@ class Live:
         if any(m.training for m in model.modules()):
             raise ValueError('Frozen evaluation model required')
         self.model = model
-        self.reader = Stream(model.ef,'projected',positions(model.ef))
+        self.reader = Stream(model.ef,'projected',positions(model.ef),
+                             balanced=not getattr(model.ef,'full_mass',False))
         self.reset()
 
     def reset(self):
@@ -98,7 +101,8 @@ def packed(model,samples,extra=None,*,alt_head=None):
     readers = [(stream.reader,reads)]
     if alt_head is not None:
         alt = [[] for _ in samples]
-        readers.append((Stream(alt_head,'projected',positions(alt_head)),alt))
+        readers.append((Stream(alt_head,'projected',positions(alt_head),
+                               balanced=not getattr(alt_head,'full_mass',False)),alt))
     maps = {}
     device = next(model.parameters()).device
     for start in range(0,len(samples[order[0]]['video']),16):
