@@ -47,7 +47,10 @@ def fit(net,tr,va,cfg,p,dest,ckpt):
     print('tune',runtime,flush=True)
     val = je.extract(net,[je.Prefix(va,128)],runtime,'val')
     train = je.extract(net,views,runtime,'train')
-    head = jq.Readout.from_parent(net.ef)
+    # Match frozen projection flags for bitwise GPU replay. je.fit enables the
+    # full trainable C0 on its independent copy after the zero-branch check.
+    head = jq.Readout.from_parent(net.ef).eval().requires_grad_(False)
+    head.detail.requires_grad_(True)
     jq.calibrate(head,train)
     sample = train['tokens'][:8,0].cuda()
     lengths = train['lengths'][:8]
