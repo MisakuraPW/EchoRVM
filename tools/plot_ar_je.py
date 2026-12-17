@@ -20,7 +20,9 @@ def main():
     colors = dict(parent='#50565a',cumulative='#a8731b',JT='#086d7f',JE='#b23946')
     if 'JA' in lock:
         colors['JA'] = '#603887'
-    for arm in (('JA',) if 'JA' in lock else ('JT','JE')):
+    if 'JQ' in lock:
+        colors = dict(JM='#50565a',JQ='#086d7f')
+    for arm in (('JQ',) if 'JQ' in lock else ('JA',) if 'JA' in lock else ('JT','JE')):
         with (d/(arm+'.csv')).open(encoding='utf-8-sig') as f:
             logs = list(csv.DictReader(f))
         epochs = [int(r['epoch']) for r in logs]
@@ -39,9 +41,12 @@ def main():
         a.legend(frameon=False,fontsize=8)
         a.set_ylabel('EF error (pp)')
         a.grid(axis='y',alpha=.18)
-    fig.suptitle('Rolling EF | '+load('protocol.json')['source']+' | Averages use past predictions only')
+    fig.suptitle('Rolling EF | JQ vs JM' if 'JQ' in lock else
+                 'Rolling EF | '+load('protocol.json')['source']+' | Averages use past predictions only')
     fig.savefig(d/'trajectory.png',dpi=175)
     plt.close(fig)
+    if 'JQ' in lock:
+        return
     timing = load('timing.json')['train256']
     if 'unavailable' in timing:
         return

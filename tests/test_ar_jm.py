@@ -6,6 +6,7 @@ from torch import nn
 
 from models.ef_readout import TemporalEFReadout
 from research_pipeline import ar_jm as jm
+from research_pipeline.ar_jq import Readout
 
 
 class Backbone(nn.Module):
@@ -84,6 +85,13 @@ class Tests(unittest.TestCase):
             video = torch.cat([x,x[-1:].expand((-n)%16,-1,-1,-1)])
             batch.append(dict(video=video,nframes=n,targets=(0,n-1)))
         y,z = jm.packed(self.net,batch)
+        q,masks,alt = jm.packed(self.net,batch,alt_head=Readout.from_parent(self.net.ef).eval())
+        self.assertTrue(torch.equal(masks,z))
+        for a,b,c in zip(y,q,alt,strict=True):
+            if a is not None:
+                self.assertTrue(torch.equal(a,b) and torch.equal(a,c))
+            else:
+                self.assertIsNone(c)
         for i,row in enumerate(batch):
             s = jm.Live(self.net)
             masks,pred = [],[]

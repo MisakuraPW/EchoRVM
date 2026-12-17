@@ -97,7 +97,8 @@ class Stream:
                 if len(self.d)<3:
                     self.d.append(latest)
                     return None
-                z = torch.cat((*self.d,latest),1).repeat_interleave(2,dim=1)
+                native = torch.cat((*self.d,latest),1)
+                z = native.repeat_interleave(2,dim=1)
                 self.d.append(latest)
             x = self.head.norm(z+self.pos)
             a = self.head.score(x)
@@ -105,6 +106,10 @@ class Stream:
                 return Summary((x[:,:n]*a[:,:n].softmax(1)).sum(1),a[:,:n].logsumexp(1))
             out = merge(pool(64),self.history())
             self.retire(pool(16))
+        if out is not None and hasattr(self.head,'regress_moments'):
+            if self.mode!='projected':
+                raise ValueError('JQ requires the projected FIFO')
+            return self.head.regress_moments(out.mean,native)
         return None if out is None else self.head.regress(out.mean).squeeze(-1)*100
 
 

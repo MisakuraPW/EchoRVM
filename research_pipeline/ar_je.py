@@ -48,6 +48,8 @@ def read(head, desc, history, retain, *, shares=None):
     # Prepare the retiring slot for the NEXT read only. No overlapping window is summed twice.
     mean,mass = merge(x[:,:16],a[:,:16],history)
     pending = History(mean,mass,1 if history is None else history.count+1)
+    if hasattr(head,'regress_moments'):
+        return head.regress_moments(h,head.project(desc[:,::2])),pending
     return head.regress(h).squeeze(-1)*100,pending
 
 

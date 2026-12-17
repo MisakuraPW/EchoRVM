@@ -129,13 +129,13 @@ def measure(models,x,key):
 
 
 @torch.no_grad()
-def benchmark(net,templates,x,*,extra=None):
+def benchmark(net,templates,x,*,extra=None,extra_key='JH'):
     net.cpu()
     if extra is not None:
         extra.cpu()
     models = dict(dual=independent(templates),JE=[net],JM=[net])
     if extra is not None:
-        models['JH'] = [extra]
+        models[extra_key] = [extra]
     result = {}
     for k,items in models.items():
         for m in items:

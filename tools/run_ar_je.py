@@ -31,7 +31,7 @@ SYSTEMS = ('parent','cumulative',*ARMS)
 
 
 def retention(arm):
-    return {'parent':False,'JT':False,'JE':True,'JA':'all'}[arm]
+    return {'parent':False,'JT':False,'JE':True,'JA':'all','JQ':True}[arm]
 
 
 def choose(jd,candidate,anchor):

@@ -89,12 +89,16 @@ class Live:
 
 
 @torch.no_grad()
-def packed(model,samples,extra=None):
+def packed(model,samples,extra=None,*,alt_head=None):
     """Match JF batching exactly; EF cohort can shrink independently of segmentation."""
     stream = Live(model)
     order = sorted(range(len(samples)),key=lambda i:-len(samples[i]['video']))
     desc_ids = None
     reads = [[] for _ in samples]
+    readers = [(stream.reader,reads)]
+    if alt_head is not None:
+        alt = [[] for _ in samples]
+        readers.append((Stream(alt_head,'projected',positions(alt_head)),alt))
     maps = {}
     device = next(model.parameters()).device
     for start in range(0,len(samples[order[0]]['video']),16):
@@ -106,17 +110,18 @@ def packed(model,samples,extra=None):
         # Only complete arrivals enter the EF FIFO; nothing relies on clinical labels.
         complete = [i for i in live if samples[i]['nframes']>=start+16]
         if complete:
-            r = stream.reader
-            if desc_ids is not None and complete!=desc_ids:
-                ix = [desc_ids.index(i) for i in complete]
-                r.d = type(r.d)((v[ix] for v in r.d),maxlen=3)
-                if r.h is not None:
-                    r.h = type(r.h)(r.h.mean[ix],r.h.mass[ix])
+            subset = desc[[live.index(i) for i in complete]]
+            for r,results in readers:
+                if desc_ids is not None and complete!=desc_ids:
+                    ix = [desc_ids.index(i) for i in complete]
+                    r.d = type(r.d)((v[ix] for v in r.d),maxlen=3)
+                    if r.h is not None:
+                        r.h = type(r.h)(r.h.mean[ix],r.h.mass[ix])
+                value = r.push(subset)
+                if value is not None:
+                    for i,pred in zip(complete,value,strict=True):
+                        results[i].append(pred)
             desc_ids = complete
-            value = r.push(desc[[live.index(i) for i in complete]])
-            if value is not None:
-                for i,pred in zip(complete,value,strict=True):
-                    reads[i].append(pred)
         for row,i in enumerate(live):
             for t in samples[i]['targets']:
                 if start<=t<start+16:
@@ -128,4 +133,8 @@ def packed(model,samples,extra=None):
     if hard:
         hard = torch.stack(hard).float()
         logits = torch.stack((1-hard,hard),1 if extra is None else 2)
-    return [torch.stack(v) if v else None for v in reads],logits
+    def stack(seq):
+        return [torch.stack(v) if v else None for v in seq]
+    if alt_head is not None:
+        return stack(reads),logits,stack(alt)
+    return stack(reads),logits
