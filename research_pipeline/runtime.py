@@ -174,7 +174,8 @@ def probe(request):
     exp.model.to(device)
     exp.set_checkpointing(selection['gradient_checkpointing'])
     exp.train_mode()
-    optimizer = torch.optim.AdamW([p for p in exp.model.parameters() if p.requires_grad], lr=cfg['training']['lr'],
+    params = exp.optimizer_groups() if hasattr(exp,'optimizer_groups') else [p for p in exp.model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(params, lr=cfg['training']['lr'],
                                  weight_decay=cfg['training']['weight_decay'], betas=tuple(cfg['training']['betas']))
     scaler = make_scaler(cfg, device)
     data = loader(exp.train, cfg, selection)

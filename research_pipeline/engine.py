@@ -197,6 +197,8 @@ def run_training(cfg, source):
     if not params:
         raise ValueError('No trainable parameters')
     train = cfg['training']
+    if hasattr(exp,'optimizer_groups'):
+        params = exp.optimizer_groups()
     optimizer = torch.optim.AdamW(params, lr=train['lr'], weight_decay=train['weight_decay'], betas=tuple(train['betas']))
     per_epoch = math.ceil(len(exp.train)/train['effective_batch'])
     schedule_epochs = train.get('schedule_epochs') or train['epochs']

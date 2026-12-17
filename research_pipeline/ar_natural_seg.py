@@ -78,11 +78,12 @@ class NaturalVideos(torch.utils.data.Dataset):
             x = np.array(raw[:real],copy=True)
         finally:
             _close(raw)
-        masks = np.stack([_trace_mask(t) for t in sorted(c['traces'],key=lambda t:t['frame'])],-1)
+        masks = np.stack([_trace_mask(t) for t in sorted(c['traces'],key=lambda t:t['frame'])],-1) if targets else None
         seed = int(_rng(self.seed,'natural',i,self.epoch.value).integers(2**32))
         # The existing nearest-neighbour zoom transforms both mask channels at once.
         video,mask = _prepare_video(x,masks,self.aug,seed)
-        mask = mask.reshape(112,112,len(targets)).permute(2,0,1).contiguous()
+        if targets:
+            mask = mask.reshape(112,112,len(targets)).permute(2,0,1).contiguous()
         return dict(video=pad_tail(video,pad),patient=patient,targets=targets,mask=mask,
                     fps=c['fps'],nframes=c['frames'],pad=pad,prefix_frames=0,sample_id=str(i),
                     frame_indices=torch.arange(real+pad).clamp_max(real-1))
