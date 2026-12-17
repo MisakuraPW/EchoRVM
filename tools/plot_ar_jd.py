@@ -12,6 +12,9 @@ import matplotlib.pyplot as plt
 def draw(root):
     def read(name):
         return json.loads((root/(name+'.json')).read_text())
+    lock = read('TEST_LOCK')
+    arm = 'JOD' if 'JOD' in lock else 'JD'
+    source = lock['source'] if arm=='JOD' else 'JS1'
     with (root/'metrics.csv').open(encoding='utf-8-sig') as f:
         history = list(csv.DictReader(f))
     plots = root/'plots'
@@ -24,15 +27,15 @@ def draw(root):
     axes[0].set(xlabel='Epoch',ylabel='TRAIN soft Dice loss')
     for key,color in [('dice','#147577'),('global_dice','#7d4974')]:
         axes[1].plot(epochs,[float(r[key])*100 for r in history],'.-',color=color,label=key)
-    axes[1].axhline(read('cache')['initial']['dice']*100,ls=':',color='k',label='JS1 patient')
-    axes[1].axvline(read('TEST_LOCK')['JD']['epoch'],color='k',lw=.8)
+    axes[1].axhline(read('cache')['initial']['dice']*100,ls=':',color='k',label=source+' patient')
+    axes[1].axvline(lock[arm]['epoch'],color='k',lw=.8)
     axes[1].set(xlabel='Epoch',ylabel='VAL Dice (%)')
     axes[1].legend(frameon=False)
     fig.savefig(plots/'training.png',dpi=170)
     plt.close(fig)
     fig, axes = plt.subplots(1,2,figsize=(10,4.2),layout='constrained')
     for ax,split in zip(axes,['val','test']):
-        stats = read(split)['seg']
+        stats = read(split)['seg_pair' if arm=='JOD' else 'seg']
         ax.axvline(0,c='#333333',lw=.8)
         names = []
         for key in ('all','early','later','ED','ES','tail'):
@@ -45,9 +48,22 @@ def draw(root):
         ax.set_yticks(range(len(names)),names)
         ax.invert_yaxis()
         ax.set(title=split.upper(),xlabel='Patient Dice difference (pp)')
-    fig.suptitle('JD minus JS1  /  paired 95% intervals  /  phases by annotated area')
+    fig.suptitle(f'{arm} minus {source} / paired 95% intervals / phases by annotated area')
     fig.savefig(plots/'paired.png',dpi=170)
     plt.close(fig)
+    if arm=='JOD':
+        fig,axes = plt.subplots(1,2,figsize=(9,3.8),layout='constrained')
+        for ax,split in zip(axes,['val','test']):
+            data = read(split)['sensitivity']
+            stats = data['seg']['metrics']
+            for key,label,color in [('parent',source,'#665779'),('JOD','JOD','#147577')]:
+                values = [stats[k][key]*100 for k in ('dice0','dice7')]
+                ax.plot([0,7],values,'o-',label=label,color=color)
+            ax.set(xticks=[0,7],xlabel='Start frame',ylabel='Patient Dice (%)',
+                   title=f"{split.upper()} matched n={data['seg_n']}")
+            ax.legend(frameon=False)
+        fig.savefig(plots/'starts.png',dpi=170)
+        plt.close(fig)
 
 
 if __name__=='__main__':

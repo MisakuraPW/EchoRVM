@@ -120,7 +120,9 @@ def tune(head, cache):
     return dict(micro=max(report, key=lambda x:x['cases_s'])['micro'], probes=report)
 
 
-def fit(net, train, val, dest, ckpt, protocol):
+def fit(net, train, val, dest, ckpt, protocol, *, parent_hash=None):
+    if parent_hash is None:
+        parent_hash = protocol['source']['JS1']
     dec = net.seg.requires_grad_(True)
     if not isinstance(dec.pos_embed, torch.nn.Parameter) or len(dec.blocks) != 4:
         raise ValueError('Expected original JS1 head')
@@ -170,9 +172,9 @@ def fit(net, train, val, dest, ckpt, protocol):
         raise ValueError('Selection replay mismatch')
     result = ckpt/'best.pt'
     if not result.exists():
-        atomic_torch_save(dict(source=protocol['source']['JS1'], epoch=best['epoch'], model=net.state_dict()), result)
+        atomic_torch_save(dict(source=parent_hash, epoch=best['epoch'], model=net.state_dict()), result)
     payload = torch.load(result, map_location='cpu', weights_only=False)
-    if (payload['epoch'] != best['epoch'] or payload['source'] != protocol['source']['JS1']
+    if (payload['epoch'] != best['epoch'] or payload['source'] != parent_hash
             or any(not torch.equal(t.cpu(), payload['model'][k]) for k, t in net.state_dict().items())):
         raise ValueError('Export drift')
     return dict(epoch=best['epoch'], dice=best['dice'], trained_epochs=len(history), sha256=file_hash(result))
