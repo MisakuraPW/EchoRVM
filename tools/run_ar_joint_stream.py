@@ -117,7 +117,7 @@ def independent(templates):
     return ef,seg
 
 
-def timed_stream(nets,video,retain=False):
+def timed_stream(nets,video,retain=False,*,frame_refiner=None):
     joint = len(nets)==1
     ef,seg = nets[0],nets[-1]
     eh,sh = (ef.ef,seg.seg) if joint else (ef.head,seg.head)
@@ -134,7 +134,10 @@ def timed_stream(nets,video,retain=False):
         # Compact the descriptor storage, not a view retaining the spatial grid.
         cache.append(one['frame_outputs'].mean(2).contiguous())
         cache = cache[-4:]
-        labels = sh(two['features'].flatten(0,1),14).argmax(1).repeat_interleave(2,0)
+        logits = sh(two['features'].flatten(0,1),14)
+        labels = (logits.argmax(1).repeat_interleave(2,0) if frame_refiner is None
+                  else (frame_refiner.dense(clip,logits)>0).long())
+        del logits
         if retain:
             masks.append(labels)
         if len(cache)==4:

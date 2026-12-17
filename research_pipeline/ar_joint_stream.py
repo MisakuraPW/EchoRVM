@@ -53,8 +53,10 @@ class Union(NaturalVideos):
                     seg=sum(bool(r[1]) for r in self.records))
 
 
-def forward(net,samples,*,dense=False,recompute=False):
+def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None):
     """Pack by length. Retirement only drops completed cines at the end of the active batch."""
+    if frame_refiner is not None and not dense:
+        raise ValueError('Frame correction must process every arrival')
     order = sorted(range(len(samples)),key=lambda i:-len(samples[i]['video']))
     lengths = [len(samples[i]['video']) for i in order]
     if not lengths or any(n%16 or not n for n in lengths):
@@ -85,8 +87,16 @@ def forward(net,samples,*,dense=False,recompute=False):
         fifo.append(desc)
         if dense:
             decoded = net.seg(planes,14)
+            if frame_refiner is not None:
+                # Predict all slots independently of labels; retain only real scoring positions.
+                margins = frame_refiner.dense(x,decoded)
             for r,i,j,a in needed:
-                maps[i,j] = decoded[r*8+a].clone()
+                original = decoded[r*8+a]
+                if frame_refiner is None:
+                    maps[i,j] = original.clone()
+                else:
+                    t = samples[i]['targets'][j]-start
+                    maps[i,j] = torch.cat((original,margins[r*16+t][None]),0)
         elif needed:
             for l,(_,i,j,_) in enumerate(needed):
                 maps[i,j] = planes[l]
