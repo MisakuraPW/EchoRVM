@@ -65,8 +65,12 @@ class TestJG(unittest.TestCase):
             jg.amplitude(a.repeat_interleave(2,1))
 
     def test_gate(self):
+        import numpy as np
         d = dict(all=dict(instant=dict(delta=-.04),mean5=dict(delta=.04)),
                  under50=dict(instant=dict(delta=.1)),**{'50plus':dict(instant=dict(delta=.05))})
-        self.assertTrue(jg.gate(d))
+        d['all']['instant']['delta'] = np.float64(-.029)
+        self.assertIs(jg.gate(d),False)
+        d['all']['instant']['delta'] = -.04
+        self.assertIs(jg.gate(d),True)
         d['under50']['instant']['delta'] = .101
         self.assertFalse(jg.gate(d))

@@ -91,7 +91,7 @@ def stream(net, video, *, route=None, times=None, masks=None):
 
 
 def gate(groups):
-    return (groups['all']['instant']['delta'] <= -.03 and
+    return bool(groups['all']['instant']['delta'] <= -.03 and
             groups['50plus']['instant']['delta'] <= .05 and
             groups['under50']['instant']['delta'] <= .10 and
             groups['all']['mean5']['delta'] <= .05)
