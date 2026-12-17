@@ -148,7 +148,20 @@ def main():
         limit = 32 if smoke else None
         tr = [jd.TrainViews(manifest,data['augmentation'],v,limit) for v in range(3)]
         val = NaturalVideos(manifest,'val',42,limit=limit)
-        lock_selection(dest/'protocol.json',protocol)
+        locked = dest/'TEST_LOCK.json'
+        if locked.exists():
+            # The original run stopped serializing NumPy booleans after locking epoch 5.
+            # Only allow this exact prior code pair to resume at evaluation, never training.
+            old = read(dest/'protocol.json')
+            previous = ['96fec5e29cd87aefcd056092c6ef31d5ee2f9b2fd8ea67643fc821d41279f84e',
+                        'e33357a9cdbc8248919300ecf3c349251bc44d6309b4c7916fa01ed14105cb1a']
+            if old!=protocol and old!=dict(protocol,code=previous+protocol['code'][2:]):
+                raise ValueError('Protocol drift')
+            if old!=protocol:
+                lock_selection(dest/'report_fix.json',dict(code=protocol['code'],original=old['code'],
+                               lock=file_hash(locked),change='serialize decision flags as native bool'))
+        else:
+            lock_selection(dest/'protocol.json',protocol)
         i = next(i for i,c in enumerate(val.cases) if c['frames']>=128)
         x = val[i]['video'][None,:128].cuda()
         with torch.no_grad():
@@ -182,6 +195,8 @@ def main():
             raise ValueError('Backbone or EF changed')
         net.eval().requires_grad_(False).zero_grad(set_to_none=True)
         names = ['protocol.json','runtime.json','cache.json','metrics.csv','timing.json']
+        if (dest/'report_fix.json').exists():
+            names.append('report_fix.json')
         with torch.no_grad():
             if not torch.equal(before,timed_stream([net],x,True)[0]):
                 raise ValueError('EF drift')

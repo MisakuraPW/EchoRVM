@@ -73,6 +73,9 @@ class JPTests(unittest.TestCase):
         self.assertTrue(all(p.grad is None for p in model.parameters()))
 
     def test_geometry_and_gates(self):
+        import json
+        import numpy as np
+        json.dumps(jp.gates(.05,np.float64(.03),.9,True))
         from tools.run_ar_jp import paired
         frames = [dict(case='a',nframes=130,t=gt,f=f,base_p=b,JP_p=gt,base_dice=.9,JP_dice=1.)
                   for gt,f,b in [(80,0,160),(160,19,80)]]

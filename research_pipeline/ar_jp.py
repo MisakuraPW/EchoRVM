@@ -79,5 +79,5 @@ def summary(data,bootstrap):
 
 
 def gates(g,d,j,fast):
-    return dict(geometry=g<=-.10 and d>=-.02,segmentation=d>=.03 and g<=.05,
-                shared=j<=1 and fast)
+    return dict(geometry=bool(g<=-.10 and d>=-.02),segmentation=bool(d>=.03 and g<=.05),
+                shared=bool(j<=1 and fast))
