@@ -57,3 +57,18 @@ class Tests(unittest.TestCase):
             jc.positions(TemporalEFReadout(384,temporal_relation=True).eval())
         with self.assertRaises(ValueError):
             jc.positions(self.head.train())
+
+    def test_full_video_summary(self):
+        import numpy as np
+        from tools.ar_rolling_stats import paired
+        a = np.full((2,14),np.nan)
+        a[0,0] = 40
+        a[1,:] = 60
+        a[1,-1] = 74
+        results = jc.full_video(dict(JE=a,JOD=a.copy()),[41,60],[70,279],paired)
+        self.assertEqual(results['all']['unused_physical_frames'],13)
+        self.assertEqual(results['long']['JE']['last_real']['mae'],14)
+        self.assertEqual(results['long']['JE']['mean_all']['mae'],1)
+        self.assertEqual(results['short']['JE']['first']['bias'],-1)
+        self.assertEqual(results['all']['JE']['instant']['mae'],1)
+        self.assertEqual(results['all']['paired_mae_delta_lo_hi']['JE_minus_JOD_mean_all'],[0,0,0])

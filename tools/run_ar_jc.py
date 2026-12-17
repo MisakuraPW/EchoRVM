@@ -1,6 +1,7 @@
 """JC: FP32 equivalence and timing of three schedules of one sealed JE predictor."""
 import argparse
 import csv
+import copy
 from pathlib import Path
 import sys
 import time
@@ -15,6 +16,7 @@ from research_pipeline.config import safe_name
 from research_pipeline.engine import csv_rows
 from tools import run_ar_ja as ja,run_ar_je as base
 from tools.run_ar_rolling import opaque,frames
+from tools.ar_rolling_stats import paired
 from tools.run_patch8_stage_a import read,lock_selection
 from utils.final_temporal_data import _load_manifest,build_manifest
 
@@ -103,21 +105,23 @@ def archived():
             key = r['case'],int(r['end'])
             if key in rows:
                 raise ValueError('Duplicate VAL observation')
-            rows[key] = float(r['JE']),float(r['target']),int(r['nframes'])
+            rows[key] = float(r['JE']),float(r['parent']),float(r['target']),int(r['nframes'])
     return rows
 
 
 @torch.no_grad()
-def evaluate(net,cases,split,pos,batch_size,dest,smoke):
+def evaluate(net,cases,split,pos,batch_size,dest,smoke,parent_head):
+    parent_head.cuda()
     ds = base.Prefix(cases,max(c['frames'] for c in cases))
     batches = list(base.batches(ds.lengths,batch_size))
     loader = torch.utils.data.DataLoader(ds,batch_sampler=batches,num_workers=2,prefetch_factor=1)
-    results = {k:np.full((len(ds),max(ds.lengths)-3),np.nan) for k in (*MODES,'official')}
+    results = {k:np.full((len(ds),max(ds.lengths)-3),np.nan) for k in (*MODES,'official','JOD')}
     count,start = 0,time.perf_counter()
     for j,(idx,x) in enumerate(zip(batches,loader,strict=True)):
         state = None
         streams = {k:jc.Stream(net.ef,k,pos) for k in MODES}
         original = je.Online(net.ef,True)
+        parent = je.Online(parent_head,False)
         for step,clip in enumerate(x.cuda().split(16,1)):
             out = net.backbone.stream_clip(clip,state)
             state = out['final_state']
@@ -128,7 +132,7 @@ def evaluate(net,cases,split,pos,batch_size,dest,smoke):
             if not torch.equal(desc[:,::2],desc[:,1::2]):
                 raise ValueError('Unexpected expansion')
             del out,masks,desc
-            y = dict(official=original.push(full))
+            y = dict(official=original.push(full),JOD=parent.push(full))
             for key,s in streams.items():
                 y[key] = s.push(full if key=='raw' else native)
             if step<3:
@@ -149,7 +153,11 @@ def evaluate(net,cases,split,pos,batch_size,dest,smoke):
                 real_complete_frames=16*sum(ds.lengths),seconds=time.perf_counter()-start)
     if not smoke and desc['mature']!={'val':1131,'test':1104}[split]:
         raise ValueError('Wrong cohort')
-    for k,y in results.items():
+    parent_head.cpu()
+    desc['full_video'] = jc.full_video(dict(JOD=results['JOD'],JE=results['official']),target,
+                         [c['frames'] for c in cases],paired)
+    for k in (*MODES,'official'):
+        y = results[k]
         d = abs(y[keep]-results['official'][keep])
         desc[k] = dict(base.metrics(y,target),mae128=float(abs(y[eligible,4]-target[eligible]).mean()),
                        max_abs_pp=float(d.max()),mean_abs_pp=float(d.mean()),over_limit=int((d>LIMIT).sum()))
@@ -160,15 +168,16 @@ def evaluate(net,cases,split,pos,batch_size,dest,smoke):
         for i,j in zip(*keep.nonzero()):
             key = opaque(cases[i]['patient']),int(64+j*16)
             if key[1]<=256:
-                value,t,n = reference.pop(key)
+                value,parent_value,t,n = reference.pop(key)
                 if (t,n)!=(target[i],cases[i]['frames']):
                     raise ValueError('Changed VAL label or length')
-                mismatch.append(abs(results['official'][i,j]-value))
+                mismatch.append((abs(results['official'][i,j]-value),abs(results['JOD'][i,j]-parent_value)))
             rows.append(dict(case=key[0],end=key[1],target=target[i],
                              **{k:y[i,j] for k,y in results.items()}))
         if not smoke and reference:
             raise ValueError('Incomplete VAL replay')
-        desc['archive'] = dict(n=len(mismatch),max_abs_pp=max(mismatch))
+        desc['archive'] = dict(n=len(mismatch),max_abs_pp=float(np.max(mismatch)),
+                               JE_JOD_max=np.max(mismatch,axis=0).tolist())
         if not smoke:
             csv_rows(dest/'val_reads.csv',rows)
     write_json(dest/(split+'.json'),desc)
@@ -202,6 +211,7 @@ def main():
         net = base.parent.experiment(cfg).model.cuda()
         base.jod.jo.load_net(net,path)
         net.requires_grad_(False)
+        parent_head = copy.deepcopy(net.ef).cpu()
         net.ef = ja.reference(net,'JE',protocol)
         pos = jc.positions(net.ef)
         protocol.update(model=base.signature(net),parameter_count=sum(p.numel() for p in net.parameters()),
@@ -210,7 +220,7 @@ def main():
         lock_selection(dest/'protocol.json',protocol)
         val = manifest['val'][:32] if smoke else manifest['val']
         runtime = read(ja.JE/'runtime.json')
-        result = evaluate(net,val,'val',pos,runtime['batch'],dest,smoke)
+        result = evaluate(net,val,'val',pos,runtime['batch'],dest,smoke,parent_head)
         names = ['protocol.json','val.json']
         if smoke:
             mark_done(dest,names)
@@ -228,7 +238,7 @@ def main():
                               local_frames=16,max_prefix=0,splits=('test',),minimum_frames=64)['test']
         if len(test)!=1267 or dev.intersection(c['patient'] for c in test) or len({c['patient'] for c in test})!=len(test):
             raise ValueError('Invalid TEST cohort')
-        evaluate(net,test,'test',pos,runtime['batch'],dest,False)
+        evaluate(net,test,'test',pos,runtime['batch'],dest,False,parent_head)
         if protocol['model']!=base.signature(net):
             raise ValueError('Unexpected model change')
         mark_done(dest,names+['TEST_LOCK.json','timing.json','val_reads.csv','test.json'])

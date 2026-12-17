@@ -106,3 +106,47 @@ class Stream:
             out = merge(pool(64),self.history())
             self.retire(pool(16))
         return None if out is None else self.head.regress(out.mean).squeeze(-1)*100
+
+
+def full_video(predictions,target,lengths,bootstrap):
+    """Patient-equal summaries; never flatten all available reads across patients."""
+    import numpy as np
+    lengths = np.asarray(lengths)
+    target = np.asarray(target)
+    counts = lengths//16-3
+    if len(counts)!=len(target) or not len(target) or counts.min()<1:
+        raise ValueError('No mature EF')
+    features = {}
+    for k in ('JOD','JE'):
+        y = np.asarray(predictions[k],dtype=float)
+        valid = np.arange(y.shape[1])[None,:]<counts[:,None]
+        if y.shape[1]<counts.max() or not np.array_equal(np.isfinite(y),valid):
+            raise ValueError('Unmatched mature outputs')
+        err = y-target[:,None]
+        features[k] = dict(first=err[:,0],last_real=err[np.arange(len(y)),counts-1],
+                           mean_all=np.nansum(err,1)/counts,instant=np.nanmean(abs(err),1))
+    result = {}
+    for name,keep in [('all',lengths>=64),('short',lengths<128),('long',lengths>=128)]:
+        if not keep.any():
+            continue
+        item = dict(n=int(keep.sum()),reads=int(counts[keep].sum()),unused_physical_frames=int((lengths[keep]%16).sum()),
+                    incomplete_tails=int(((lengths[keep]%16)!=0).sum()))
+        contrasts = {}
+        for k,row in features.items():
+            item[k] = {}
+            for metric,e in row.items():
+                z = e[keep]
+                if metric=='instant':
+                    valid = predictions[k][keep]-target[keep,None]
+                    item[k][metric] = dict(mae=float(z.mean()),bias=float(np.nanmean(valid,1).mean()),
+                                           rmse=float(np.sqrt(np.nanmean(valid**2,1).mean())))
+                else:
+                    item[k][metric] = dict(mae=float(abs(z).mean()),bias=float(z.mean()),rmse=float(np.sqrt((z**2).mean())))
+            contrasts[k+'_mean_all_minus_last'] = abs(row['mean_all'][keep])-abs(row['last_real'][keep])
+        for metric in features['JE']:
+            contrasts['JE_minus_JOD_'+metric] = abs(features['JE'][metric][keep])-abs(features['JOD'][metric][keep])
+        diffs = np.column_stack(list(contrasts.values()))
+        intervals = bootstrap(diffs,np.zeros_like(diffs))
+        item['paired_mae_delta_lo_hi'] = {k:v[2:].tolist() for k,v in zip(contrasts,intervals)}
+        result[name] = item
+    return result
