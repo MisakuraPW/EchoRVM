@@ -13,8 +13,8 @@ def draw(root):
     def read(name):
         return json.loads((root/(name+'.json')).read_text())
     lock = read('TEST_LOCK')
-    arm = next(k for k in ('JF','JP','JOD','JD') if k in lock)
-    source = (read('protocol')['base'] if arm=='JP' else
+    arm = next(k for k in ('JH','JF','JP','JOD','JD') if k in lock)
+    source = ('JF' if arm=='JH' else read('protocol')['base'] if arm=='JP' else
               read('protocol')['source'] if arm=='JF' else lock.get('source','JS1'))
     with (root/'metrics.csv').open(encoding='utf-8-sig') as f:
         history = list(csv.DictReader(f))
@@ -26,7 +26,7 @@ def draw(root):
     epochs = [int(row['epoch']) for row in history]
     axes[0].plot(epochs,[float(r['train_loss']) for r in history],'.-',c='#147577')
     axes[0].set(xlabel='Epoch',ylabel={'JP':'TRAIN Dice + paired area loss',
-                'JF':'TRAIN edge-weighted BCE'}.get(arm,'TRAIN soft Dice loss'))
+                'JF':'TRAIN edge-weighted BCE','JH':'TRAIN edge-weighted BCE'}.get(arm,'TRAIN soft Dice loss'))
     for key,color in [('dice','#147577'),('global_dice','#7d4974')]:
         axes[1].plot(epochs,[float(r[key])*100 for r in history],'.-',color=color,label=key)
     axes[1].axhline(read('cache')['initial']['dice']*100,ls=':',color='k',label='Initial patient Dice')
@@ -40,7 +40,7 @@ def draw(root):
         stats = read(split)['seg_pair' if arm=='JOD' else 'seg']
         ax.axvline(0,c='#333333',lw=.8)
         names = []
-        for key in ('all','early','later','ED','ES','small_ES','tail'):
+        for key in ('all','early','later','ED','ES','small_ES','offset0','offset1','tail'):
             if key in stats:
                 r = stats[key]
                 i = len(names)

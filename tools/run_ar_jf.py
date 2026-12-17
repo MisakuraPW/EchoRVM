@@ -43,11 +43,11 @@ def plan(tag,smoke):
 
 
 @torch.no_grad()
-def extract(net,sets,name):
+def extract(net,sets,name,*,with_pair=False):
     n,v = len(sets[0]),len(sets)
     shape = (n,v,2,112,112)
-    images = torch.empty(shape,device='cuda')
-    margins = torch.empty_like(images)
+    images = torch.empty((*shape[:3],2,112,112) if with_pair else shape,device='cuda')
+    margins = torch.empty(shape,device='cuda')
     masks = torch.empty(shape,dtype=torch.uint8,device='cuda')
     reader = jd.TokenReader(net.backbone)
     start = time.perf_counter()
@@ -66,7 +66,11 @@ def extract(net,sets,name):
             m = logits[:,1]-logits[:,0]
             if not torch.equal(m>0,logits.argmax(1).bool()) or not torch.isfinite(m).all():
                 raise ValueError('Nonfinite or wrong coarse masks')
-            images[offset:stop,j] = image.view(b,2,112,112)
+            if with_pair:
+                from research_pipeline.ar_jh import paired_input
+                images[offset:stop,j] = paired_input(batch,image).view(b,2,2,112,112)
+            else:
+                images[offset:stop,j] = image.view(b,2,112,112)
             margins[offset:stop,j] = m.view(b,2,112,112)
             masks[offset:stop,j].copy_(torch.stack([r['mask'] for r in batch]))
             shifted += sum(r.get('source_start',0)>0 for r in batch)
@@ -79,9 +83,11 @@ def extract(net,sets,name):
         if offset!=n:
             raise ValueError('Incomplete view')
         coverage.append(dict(patients=n,targets=n*2,clips=clips,pad=pad,shifted=shifted))
-    if not (images.amin()>=0 and images.amax()<=1 and masks.amax()<=1):
+    gray = images[:,:,:,0] if with_pair else images
+    if not (gray.amin()>=0 and gray.amax()<=1 and masks.amax()<=1):
         raise ValueError('Image or mask range')
-    return (images,margins,masks),dict(seconds=time.perf_counter()-start,views=coverage,bytes=images.numel()*9)
+    return (images,margins,masks),dict(seconds=time.perf_counter()-start,views=coverage,
+                                     bytes=images.numel()*4+margins.numel()*5)
 
 
 def optimizer(model):
