@@ -342,7 +342,7 @@ def per_case(y,target):
     return d
 
 
-def groups(outputs,target,limit):
+def groups(outputs,target,limit,contrasts=None):
     width = limit//16-3
     keep = np.isfinite(outputs['parent'][:,width-1])
     if not keep.any():
@@ -356,7 +356,8 @@ def groups(outputs,target,limit):
         d = {k:per_case(y[use,:width],target[use]) for k,y in outputs.items()}
         keys = list(d['parent'])
         item = {metric:{k:float(v[metric].mean()) for k,v in d.items()} for metric in keys}
-        contrasts = [('cumulative','parent'),('JT','parent'),('JE','parent'),('JE','JT'),('JE','cumulative')]
+        if contrasts is None:
+            contrasts = [('cumulative','parent'),('JT','parent'),('JE','parent'),('JE','JT'),('JE','cumulative')]
         def matrix(i):
             return np.column_stack([d[pair[i]][metric] for pair in contrasts for metric in keys])
         ci = paired(matrix(0),matrix(1)).reshape(len(contrasts),len(keys),5)
