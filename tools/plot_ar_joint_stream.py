@@ -10,12 +10,12 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 
-def draw(root):
+def draw(root, arm='JS1'):
     folder = root/'joint_stream'
     dest = root/'plots'
     dest.mkdir(exist_ok=True)
     anchor = json.loads((folder/'protocol.json').read_text())['config']['stages'][0]['anchor']
-    with (root/'JS1/metrics.csv').open(encoding='utf-8-sig') as f:
+    with (root/arm/'metrics.csv').open(encoding='utf-8-sig') as f:
         rows = list(csv.DictReader(f))
     values = lambda k:np.array([float(r[k]) for r in rows])
     t = values('epoch')
@@ -29,11 +29,11 @@ def draw(root):
         ax.axhline(ref,color='#4e4f5d',label='Reference')
         ax.axhline(ref+limit,color='#b54822',ls='--',label='Tolerance')
         ax.axvline(t[values('val_joint_score').argmin()],color='black',lw=.8)
-        ax.plot(t,y,'o-',color='#117b79',ms=3,label='JS1')
+        ax.plot(t,y,'o-',color='#117b79',ms=3,label=arm)
         ax.set(title=title,xlabel='Epoch')
     axes[-1].legend(frameon=False)
-    fig.suptitle('JS1  /  VAL  /  same natural trajectory, one checkpoint for both tasks')
-    fig.savefig(dest/'JS1_progress.png',dpi=170)
+    fig.suptitle(arm+'  /  VAL  /  same natural trajectory, one checkpoint for both tasks')
+    fig.savefig(dest/(arm+'_progress.png'),dpi=170)
     plt.close(fig)
     if not (folder/'timing.json').exists():
         return
@@ -41,7 +41,7 @@ def draw(root):
     fig,axes = plt.subplots(1,2,figsize=(8,3.5),layout='constrained')
     for ax,keys,labels in [(axes[0],['first_clip_ms','first_ef_step_ms','update_ms'],['1-16','49-64','80+']),
                            (axes[1],['through_first_ef_ms','all_ms'],['1-64','1-128'])]:
-        for i,(key,label,color) in enumerate([('two','Two models','#526076'),('shared','JS1','#117b79')]):
+        for i,(key,label,color) in enumerate([('two','Two models','#526076'),('shared',arm,'#117b79')]):
             p,q = np.array([data[key][k] for k in keys]).T
             x = np.arange(len(keys))+.35*(i-.5)
             ax.bar(x,p,width=.33,color=color,label=label)
@@ -51,11 +51,28 @@ def draw(root):
         ax.set(ylabel='Latency (ms)',xlabel='Frame interval')
     axes[0].legend(frameon=False)
     fig.suptitle('FP32  /  B=1  /  full masks and mature EF  /  median and p95')
-    fig.savefig(dest/'JS1_timing.png',dpi=170)
+    fig.savefig(dest/(arm+'_timing.png'),dpi=170)
     plt.close(fig)
+    sensitivity = root/'sensitivity'
+    if arm=='JO' and (sensitivity/'DONE.json').exists():
+        fig,axes = plt.subplots(2,2,figsize=(10,6),layout='constrained')
+        for i,split in enumerate(('val','test')):
+            stats = json.loads((sensitivity/(split+'.json')).read_text())
+            for j,(task,key,metric) in enumerate([('ef','output_change','absolute EF difference (pp)'),
+                                                 ('seg','abs_dice_change','absolute Dice change (pp)')]):
+                r = stats[task]['metrics'][key]
+                ax = axes[j,i]
+                scale = 100 if task=='seg' else 1
+                ax.bar(['JS1','JO'],[r['JS1']*scale,r['JO']*scale],color=['#666b87','#147577'])
+                ax.set(title=f"{split.upper()} n={stats[task+'_n']}",ylabel=metric)
+        fig.suptitle('Origins 0 and 7 / matched patients, different observed frames')
+        fig.savefig(dest/'JO_sensitivity.png',dpi=170)
+        plt.close(fig)
 
 
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root',type=Path)
-    draw(parser.parse_args().root)
+    parser.add_argument('--arm',choices=['JS1','JO'],default='JS1')
+    args = parser.parse_args()
+    draw(args.root,args.arm)
