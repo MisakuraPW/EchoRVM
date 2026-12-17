@@ -13,8 +13,8 @@ def draw(root):
     def read(name):
         return json.loads((root/(name+'.json')).read_text())
     lock = read('TEST_LOCK')
-    arm = 'JOD' if 'JOD' in lock else 'JD'
-    source = lock['source'] if arm=='JOD' else 'JS1'
+    arm = next(k for k in ('JP','JOD','JD') if k in lock)
+    source = read('protocol')['base'] if arm=='JP' else lock.get('source','JS1')
     with (root/'metrics.csv').open(encoding='utf-8-sig') as f:
         history = list(csv.DictReader(f))
     plots = root/'plots'
@@ -24,10 +24,10 @@ def draw(root):
     fig, axes = plt.subplots(1,2,figsize=(10,3.5),layout='constrained')
     epochs = [int(row['epoch']) for row in history]
     axes[0].plot(epochs,[float(r['train_loss']) for r in history],'.-',c='#147577')
-    axes[0].set(xlabel='Epoch',ylabel='TRAIN soft Dice loss')
+    axes[0].set(xlabel='Epoch',ylabel='TRAIN Dice + paired area loss' if arm=='JP' else 'TRAIN soft Dice loss')
     for key,color in [('dice','#147577'),('global_dice','#7d4974')]:
         axes[1].plot(epochs,[float(r[key])*100 for r in history],'.-',color=color,label=key)
-    axes[1].axhline(read('cache')['initial']['dice']*100,ls=':',color='k',label=source+' patient')
+    axes[1].axhline(read('cache')['initial']['dice']*100,ls=':',color='k',label='Initial patient Dice')
     axes[1].axvline(lock[arm]['epoch'],color='k',lw=.8)
     axes[1].set(xlabel='Epoch',ylabel='VAL Dice (%)')
     axes[1].legend(frameon=False)
@@ -51,6 +51,19 @@ def draw(root):
     fig.suptitle(f'{arm} minus {source} / paired 95% intervals / phases by annotated area')
     fig.savefig(plots/'paired.png',dpi=170)
     plt.close(fig)
+    if arm=='JP':
+        fig,axes = plt.subplots(1,2,figsize=(10,3.8),layout='constrained')
+        for ax,split in zip(axes,['val','test']):
+            data = read(split)['geometry']
+            for i,key in enumerate(('all','ef128')):
+                group = data[key]
+                v = group['metrics']['g_mae_pp']
+                ax.plot([0,1],[v['base'],v['JP']],'o-',label=f"{key} (n={group['valid']})")
+            ax.set(xticks=[0,1],xticklabels=[source,'JP'],title=split.upper(),
+                   ylabel='Fractional area change MAE (pp)')
+            ax.legend(frameon=False)
+        fig.savefig(plots/'geometry.png',dpi=170)
+        plt.close(fig)
     if arm=='JOD':
         fig,axes = plt.subplots(1,2,figsize=(9,3.8),layout='constrained')
         for ax,split in zip(axes,['val','test']):

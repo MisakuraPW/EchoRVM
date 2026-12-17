@@ -120,7 +120,8 @@ def tune(head, cache):
     return dict(micro=max(report, key=lambda x:x['cases_s'])['micro'], probes=report)
 
 
-def fit(net, train, val, dest, ckpt, protocol, *, parent_hash=None):
+def fit(net, train, val, dest, ckpt, protocol, *, parent_hash=None,
+        objective=jd.dice_loss, fixed_micro=None):
     if parent_hash is None:
         parent_hash = protocol['source']['JS1']
     dec = net.seg.requires_grad_(True)
@@ -130,7 +131,10 @@ def fit(net, train, val, dest, ckpt, protocol, *, parent_hash=None):
     saved = torch.load(last, map_location='cpu', weights_only=False) if last.exists() else None
     if saved and saved['protocol'] != protocol:
         raise ValueError('Resume requires same protocol')
-    runtime = saved['runtime'] if saved else tune(dec, train)
+    runtime = saved['runtime'] if saved else (
+        dict(micro=fixed_micro, matched=True) if fixed_micro is not None else tune(dec, train))
+    if fixed_micro is not None and runtime['micro'] != fixed_micro:
+        raise ValueError('Micro-batch changed')
     opt = opt_for(dec)
     history, best, bad = [], None, 0
     if saved:
@@ -147,10 +151,10 @@ def fit(net, train, val, dest, ckpt, protocol, *, parent_hash=None):
         total = torch.zeros((), device='cuda')
         order = jd.schedule(n, v, epoch)
         for step, ix in enumerate(order.split(32), 1):
-            loss, grad = jd.update(dec, opt, train, ix, runtime['micro'])
+            loss, grad = jd.update(dec, opt, train, ix, runtime['micro'], objective=objective)
             total += len(ix)*loss
             if step == 1 or step % 80 == 0:
-                print('JD', epoch, step, float(loss), float(grad), flush=True)
+                print(protocol.get('arm','JD'), epoch, step, float(loss), float(grad), flush=True)
         if not torch.isfinite(total):
             raise ValueError('Nonfinite loss')
         stat = jd.validate(dec, val)

@@ -98,14 +98,14 @@ def fetch(cache, indices, device):
     return [a[i, j].flatten(0, 1).to(device) for a in cache]
 
 
-def update(dec, opt, cache, ix, micro):
+def update(dec, opt, cache, ix, micro, *, objective=dice_loss):
     dec.train()
     opt.zero_grad(set_to_none=True)
     device = next(dec.parameters()).device
     total = torch.zeros((), device=device)
     for sub in ix.split(micro):
         tokens, mask = fetch(cache, sub, device)
-        loss = dice_loss(dec(tokens, 14), mask)*(len(sub)/len(ix))
+        loss = objective(dec(tokens, 14), mask)*(len(sub)/len(ix))
         loss.backward()
         total += loss.detach()
     grad = torch.nn.utils.clip_grad_norm_(dec.parameters(), 1., error_if_nonfinite=True)
