@@ -16,6 +16,14 @@ class Decoder(torch.nn.Module):
 
 
 class JPTests(unittest.TestCase):
+    def test_mixed_population(self):
+        from tools.run_ar_jp import population
+        rows = [dict(view='ef',patient=k,readings=[1]*5) for k in ('A','B')]
+        rows += [dict(view='seg',patient=k,source_frame=f) for k in ('A','C') for f in (5,20)]
+        self.assertEqual(population(rows)[1],dict(ef128=2,seg=2,both=1,union=3,ef128_only=1,seg_without_ef128=1))
+        with self.assertRaises(ValueError):
+            population(rows[:-1])
+
     def setUp(self):
         torch.set_num_threads(1)
         torch.manual_seed(42)

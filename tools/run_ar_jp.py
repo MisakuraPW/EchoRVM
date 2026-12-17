@@ -55,13 +55,30 @@ def plan(tag,smoke):
     return cfg,templates,protocol,path,folder,baseline
 
 
+def population(rows):
+    ef = [r['patient'] for r in rows if r['view']=='ef' and len(r['readings'])>=5]
+    seg = {}
+    for r in rows:
+        if r['view']=='seg':
+            seg.setdefault(r['patient'],[]).append(r['source_frame'])
+    if len(set(ef))!=len(ef) or any(len(v)!=2 or len(set(v))!=2 for v in seg.values()):
+        raise ValueError('Duplicate EF or incomplete mask pair')
+    a,b = set(ef),set(seg)
+    if len({opaque(k) for k in a|b})!=len(a|b):
+        raise ValueError('Case collision')
+    return {opaque(k) for k in a&b},dict(ef128=len(a),seg=len(b),both=len(a&b),union=len(a|b),
+                                     ef128_only=len(a-b),seg_without_ef128=len(b-a))
+
+
 def compare(rows,original):
     masks = lambda seq:[r for r in seq if r['view']=='seg']
     raw,stats = prior.paired(masks(original),masks(rows))
     def rename(d):
         return {k.replace('S1','JP').replace('S0','base'):v for k,v in d.items()}
     frames = [rename(r) for r in raw]
-    simultaneous = {opaque(r['patient']) for r in rows if r['view']=='ef' and len(r['readings'])>=5}
+    simultaneous,counts = population(rows)
+    if (simultaneous,counts)!=population(original):
+        raise ValueError('Unmatched population')
     common = [r for r in frames if r['case'] in simultaneous]
     if len(common)!=2*len(simultaneous):
         raise ValueError('Incomplete paired EF/seg population')
@@ -72,6 +89,7 @@ def compare(rows,original):
     # Also report global and patient-mean Dice on precisely the common subgroup.
     _,matched = prior.paired(*[[r for r in masks(s) if opaque(r['patient']) in simultaneous]
                                for s in (original,rows)])
+    geo['ef128']['population'] = counts
     return frames,{**{k:rename(r) for k,r in stats.items()},'ef128':rename(matched['all'])},geo
 
 
@@ -93,7 +111,8 @@ def report(net,exp,cfg,protocol,folder,baseline,export,split,dest,best,timing):
     if (abs(stats['all']['base']-ref['dice_mean'])>1e-6 or
             abs(stats['all']['JP']-metrics['dice_mean'])>1e-9 or
             abs(ref['instant']-metrics['instant'])>1e-6 or
-            geo['all']['n']!=ref['patients'] or geo['ef128']['n']!=ref['ef128']):
+            geo['all']['n']!=ref['patients'] or geo['ef128']['population']['ef128']!=ref['ef128'] or
+            geo['ef128']['n']!=geo['ef128']['population']['both']):
         raise ValueError('Reference drift')
     ef_rows,ef = ef_report(new,split)
     if split=='val':
@@ -157,7 +176,14 @@ def main():
                         'e33357a9cdbc8248919300ecf3c349251bc44d6309b4c7916fa01ed14105cb1a']
             if old!=protocol and old!=dict(protocol,code=previous+protocol['code'][2:]):
                 raise ValueError('Protocol drift')
-            if old!=protocol:
+            if old!=protocol and (dest/'report_fix.json').exists():
+                fix = read(dest/'report_fix.json')
+                if (fix['lock']!=file_hash(locked) or fix['original']!=old['code'] or
+                        fix['code']!=['84399fb76ec325b820901fd24f0eeaf7c55c51dfd75a7e7c652e318dc51f3d1e']+protocol['code'][1:]):
+                    raise ValueError('Changed reporting chain')
+                lock_selection(dest/'population_fix.json',dict(code=protocol['code'],preceding=file_hash(dest/'report_fix.json'),
+                         change='Auxiliary EF128 subset intersects both masks; no change to primary cohorts'))
+            elif old!=protocol:
                 lock_selection(dest/'report_fix.json',dict(code=protocol['code'],original=old['code'],
                                lock=file_hash(locked),change='serialize decision flags as native bool'))
         else:
@@ -197,6 +223,8 @@ def main():
         names = ['protocol.json','runtime.json','cache.json','metrics.csv','timing.json']
         if (dest/'report_fix.json').exists():
             names.append('report_fix.json')
+        if (dest/'population_fix.json').exists():
+            names.append('population_fix.json')
         with torch.no_grad():
             if not torch.equal(before,timed_stream([net],x,True)[0]):
                 raise ValueError('EF drift')
