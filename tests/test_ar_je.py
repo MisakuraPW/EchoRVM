@@ -113,3 +113,14 @@ class JETests(unittest.TestCase):
         self.assertFalse(je.useful(stats,'JE',True))
         self.assertEqual(stats['under50']['n'],1)
         self.assertEqual(stats['all']['paired_delta_lo_hi']['JE-JT']['M'],[0.,0.,0.])
+
+    def test_timing_by_arrival(self):
+        from tools.run_ar_je import summarize_times
+        for n in (8,16):
+            x = [list(range(1,n+1))]*20
+            s = summarize_times(x,[100]*n)
+            self.assertEqual(s['ends'][-1],16*n)
+            self.assertEqual(s['step_ms_p50_p95'][-1],[n,n])
+            self.assertEqual(s['all_ms'][0],n*(n+1)//2)
+            with self.assertRaises(ValueError):
+                summarize_times(x[1:],[100]*n)

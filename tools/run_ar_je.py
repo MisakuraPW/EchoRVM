@@ -276,10 +276,25 @@ def dense(net,head,retain,x,save=False):
     return live,times
 
 
+def summarize_times(times,live):
+    t = np.asarray(times)
+    if t.shape!=(20,len(live)) or len(live) not in (8,16) or not np.isfinite(t).all() or (t<=0).any():
+        raise ValueError('Incomplete dense timing trace')
+    pct = lambda v:np.percentile(v,[50,95]).tolist()
+    return dict(all_ms=pct(t.sum(1)),through_first_ef_ms=pct(t[:,:4].sum(1)),update_ms=pct(t[:,4:]),
+                live_bytes=live,step_ms_p50_p95=np.percentile(t,[50,95],axis=0).T.tolist(),
+                ends=list(range(16,16*len(live)+1,16)))
+
+
 @torch.no_grad()
-def benchmark(net,heads,templates,x):
-    result = parent.benchmark(net,templates,x)
-    reference,masks = parent.timed_stream([net],x,True)
+def measure(net,heads,x):
+    result = {}
+    masks,reference = dense(net,heads['parent'],False,x,True)
+    if x.size(1)==128:
+        y,z = parent.timed_stream([net],x,True)
+        torch.testing.assert_close(reference,y,rtol=0,atol=.0001)
+        if not torch.equal(masks,z):
+            raise ValueError('Original dense replay mismatch')
     for arm,head in heads.items():
         retain = arm=='JE'
         actual,y = dense(net,head,retain,x,True)
@@ -288,7 +303,7 @@ def benchmark(net,heads,templates,x):
         if arm=='parent':
             torch.testing.assert_close(y,reference,rtol=0,atol=.0001)
         z = encode(net,x)
-        reads,_ = je.packed(head,z,[8],retain)
+        reads,_ = je.packed(head,z,[x.size(1)//16],retain)
         torch.testing.assert_close(y,torch.cat(reads),rtol=0,atol=.0001)
         del z,reads,y,actual
         for _ in range(3):
@@ -297,12 +312,20 @@ def benchmark(net,heads,templates,x):
         for _ in range(20):
             live,ts = dense(net,head,retain,x)
             times.append(ts)
-        t = np.array(times)
-        pct = lambda v:np.percentile(v,[50,95]).tolist()
-        result[arm] = dict(all_ms=pct(t.sum(1)),through_first_ef_ms=pct(t[:,:4].sum(1)),
-                           update_ms=pct(t[:,4:]),live_bytes=live,dense_equal_frames=len(masks))
+        result[arm] = dict(summarize_times(times,live),dense_equal_frames=len(masks))
     if result['JE']['live_bytes'][-1]-result['parent']['live_bytes'][-1]!=260:
         raise ValueError('Unexpected storage retained')
+    return result
+
+
+@torch.no_grad()
+def benchmark(net,heads,templates,x,tr):
+    result = parent.benchmark(net,templates,x)
+    result.update(measure(net,heads,x))
+    first = next((c for c in tr if c['frames']>=256),None)
+    result['train256'] = (dict(case=opaque(first['patient']),selection='first eligible TRAIN, illustration only',
+                               **measure(net,heads,frames(first,0,256)[None].cuda()))
+                          if first else dict(unavailable='No 256-frame TRAIN case in this run'))
     return result
 
 
@@ -458,7 +481,7 @@ def main():
             lock_selection(dest/'TEST_LOCK.json',dict(parent=protocol['sha256'],**locks))
         if not (dest/'timing.json').exists():
             x = frames(next(c for c in va if c['frames']>=128),0,128)[None].cuda()
-            write_json(dest/'timing.json',benchmark(net,heads,templates,x))
+            write_json(dest/'timing.json',benchmark(net,heads,templates,x,tr))
         if smoke:
             mark_done(dest,names)
             return

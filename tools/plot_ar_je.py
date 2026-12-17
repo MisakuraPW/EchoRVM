@@ -39,6 +39,27 @@ def main():
         a.grid(axis='y',alpha=.18)
     fig.suptitle('Rolling EF | '+load('protocol.json')['source']+' | Averages use past predictions only')
     fig.savefig(d/'trajectory.png',dpi=175)
+    plt.close(fig)
+    timing = load('timing.json')['train256']
+    if 'unavailable' in timing:
+        return
+    fig,axes = plt.subplots(3,1,figsize=(10,8),layout='constrained',sharex=True)
+    for k in ('parent','JT','JE'):
+        row = timing[k]
+        ends = row['ends']
+        med,upper = zip(*row['step_ms_p50_p95'])
+        axes[0].plot(ends,med,'.-',label=k,color=colors[k])
+        axes[0].plot(ends,upper,':',color=colors[k])
+        axes[1].plot(ends,[b/1024 for b in row['live_bytes']],'.-',label=k,color=colors[k])
+        if val['256']:
+            group = val['256']['all']
+            axes[2].plot(ends[3:],[group[f'mae{t}'][k] for t in ends[3:]],'.-',color=colors[k])
+    axes[0].set(ylabel='Step time (ms)',title='One TRAIN stream: median (solid) and p95 (dotted), 20 repetitions')
+    axes[1].set(ylabel='Persistent tensors (KiB)',title='State and readout cache only, not total GPU memory')
+    axes[2].set(ylabel='EF MAE (pp)',title=f"Matched VAL only (n={val['256'].get('all',{}).get('n',0)})",
+                xticks=ends,xlabel='Frames seen')
+    axes[0].legend(frameon=False)
+    fig.savefig(d/'duration.png',dpi=175)
 
 
 if __name__=='__main__':
