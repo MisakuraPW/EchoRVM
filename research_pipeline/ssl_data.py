@@ -91,6 +91,20 @@ def load_ssl_manifest(path):
     return value
 
 
+def train_subset(manifest):
+    """Keep the parent inventory format and provenance, restrict both sampling and diagnostics."""
+    cases = [c for c in manifest['videos'] if c['split']=='train']
+    if not cases or len(cases)!=manifest['counts']['eligible_by_official_split']['train']:
+        raise ValueError('Incomplete TRAIN inventory')
+    value = dict(manifest, videos=cases, excluded=[], subset='train_only_unlabeled',
+                 parent_sha256=manifest['manifest_sha256'],
+                 counts=dict(eligible_by_official_split={'train':len(cases)},
+                             eligible_videos=len(cases),excluded_videos=0))
+    value.pop('manifest_sha256')
+    value['manifest_sha256'] = digest(value)
+    return value
+
+
 class SSLWindowDataset(torch.utils.data.Dataset):
     """One deterministic seed/epoch/video draw, backed by mmap, not saved windows."""
     def __init__(self, manifest, training, seed=42, diagnostic_cases=64, limit=None, augmentation=None):
@@ -152,7 +166,7 @@ class SSLWindowDataset(torch.utils.data.Dataset):
         return dict(video=video, frame_indices=torch.from_numpy(indices), patient=case['patient'],
                     prefix_frames=prefix, recent_start=start, recent_frames=recent, target_index=-1,
                     fps=case['fps'], source_path=case['path'], record_index=index,
-                    input_protocol='gray_repeat3', data_exposure=EXPOSURE)
+                    input_protocol='gray_repeat3', data_exposure=self.manifest.get('subset',EXPOSURE))
 
     def calibration_samples(self, batch_size):
         # Probe the longest admissible real context, not a lucky short draw.

@@ -395,6 +395,15 @@ def run_training(cfg, source):
             if improved or (epoch+1) % train['resume_every'] == 0 or progress['stopped'] or epoch+1 == run_until:
                 beat(force=True, phase='checkpoint', epoch=epoch+1)
                 save_last()
+                if epoch+1 in train.get('pin_resume_epochs', ()):
+                    # last.pt is atomically replaced, so a hard link pins this update.
+                    pin = checkpoints / f'resume_epoch_{epoch+1:04d}.pt'
+                    if not pin.exists():
+                        try:
+                            os.link(last_path, pin)
+                        except OSError:
+                            atomic_torch_save(torch.load(last_path, map_location='cpu', weights_only=False),
+                                              pin, min_free_gb=cfg['runtime']['min_free_gb'])
                 if previous_best and previous_best != progress['best_file']:
                     (checkpoints / previous_best).unlink(missing_ok=True)
             if (epoch+1) % train['checkpoint_every'] == 0 or epoch+1 in train['save_epochs'] or epoch+1 == run_until:

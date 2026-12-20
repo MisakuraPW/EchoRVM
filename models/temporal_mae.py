@@ -173,7 +173,10 @@ class TemporalMAE(EchoVideoMAE):
             pos = self.decoder_pos_embed.to(full)
         full = full + pos
         if previous is not None:
-            full = self.memory_fusion(full, self.memory_to_decoder(previous).to(full))
+            context = self.memory_to_decoder(previous).to(full)
+            if getattr(self, 'zero_decoder_history', False):
+                context = context * 0.
+            full = self.memory_fusion(full, context)
         full = self.run_blocks(full, self.decoder_blocks)
         pred = self.decoder_pred(self.decoder_norm(full))
         if self.frame_readout != 'repeat':

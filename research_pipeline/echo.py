@@ -324,6 +324,9 @@ def build(config, stage, source, device):
     if all_ssl:
         from .ssl_data import SSLWindowDataset, load_ssl_manifest
         manifest = load_ssl_manifest(data['ssl_manifest'])
+        if data.get('ssl_train_only'):
+            from .ssl_data import train_subset
+            manifest = train_subset(manifest)
         if (manifest['local_frames'], manifest['recent_frames'], manifest['max_prefix']) != (local, recent, arguments['max_prefix']):
             raise ValueError('SSL inventory and model/data window dimensions disagree')
         if backbone.reconstruction_recent_frames < recent+arguments['max_prefix']:
@@ -334,6 +337,9 @@ def build(config, stage, source, device):
         pretraining_protocol = dict(exposure=manifest['exposure'], manifest_sha256=digest(manifest),
                                     counts=manifest['counts'], labels_used=False,
                                     window_policy=manifest['sampling'])
+        if data.get('ssl_train_only'):
+            pretraining_protocol.update(exposure='train_only_unlabeled',
+                                        parent_exposure=manifest['exposure'])
     else:
         manifest = _load_manifest(data['manifest'])
         train = WindowDataset(manifest, 'train', training=not frozen, positions='balanced',
@@ -365,7 +371,7 @@ def build(config, stage, source, device):
                     head=type(backbone.head).__name__ if task != 'mae' else None,
                     loss='masked pixel objective from native model' if task == 'mae' else
                          'Huber on EF/100; metrics in pp' if task == 'ef' else 'per-sample CE + foreground soft Dice',
-                    aggregation='positions -> source frame -> patient', test_access=all_ssl,
+                    aggregation='positions -> source frame -> patient', test_access=all_ssl and not data.get('ssl_train_only',False),
                     ssl_data_exposure=pretraining_protocol.get('exposure', 'source-dependent; inspect native source provenance'),
                     diagnostic_overlap=all_ssl,
                     evaluation_scope='Seen-population reconstruction diagnostic; no held-out SSL validation or checkpoint selection' if all_ssl else
