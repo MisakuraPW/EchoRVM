@@ -6,10 +6,12 @@ SOURCE = 'b2a06c2f7f8f61b58089053906aebecb4525c1f71309969c2fe3ce85cacfcecb'
 
 
 def build(config,stage,source,device):
-    if stage['id'] not in ('E0','EC') or file_hash(source)!=SOURCE or not config['data']['ssl_train_only']:
+    if stage['id'] not in ('E0','EC','EM','ES2') or file_hash(source)!=SOURCE or not config['data']['ssl_train_only']:
         raise ValueError('Expected TRAIN-only continuation from A-R400')
     exp = echo.build(config,stage,source,device)
     m = exp.model
+    if (m.anchor_tube,m.trend_slot)!=(stage['id']=='EM',stage['id']=='ES2'):
+        raise ValueError('Unexpected mask/state intervention')
     info = exp.metadata['initialization']
     if (info['source_epoch']!=400 or info['initialized_keys'] or info['discarded_keys'] or
             (m.forward_variant,m.read_after_block,m.local_frames,m.frame_readout,m.research_mask,

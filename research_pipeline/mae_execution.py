@@ -16,7 +16,9 @@ def supported(model):
 def local_objective(model, clip, mask, indices, state):
     encoded, raw = model.encode_current(clip, mask, state, visible_indices=indices)
     writing = raw if model.memory_write_source == 'local' else encoded
-    if getattr(model, 'forward_variant', None) == 'mid_temporal_write':
+    if getattr(model, 'trend_slot', False):
+        pooled = model.write_summary(writing, mask, None, state)
+    elif getattr(model, 'forward_variant', None) == 'mid_temporal_write':
         pooled = model._call(model.temporal_writer, writing, None, None)
     elif (model.memory_mode in {'global', 'none'} and model.memory_compression == 'mean'
             and getattr(model, 'forward_variant', None) not in {'content_write', 'mid_temporal_write'}):

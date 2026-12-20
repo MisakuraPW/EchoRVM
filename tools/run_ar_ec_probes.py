@@ -266,9 +266,29 @@ def passes(d):
     return (m<=-.05 and dice>=-.10) or (dice>=.10 and m<=.05)
 
 
-def run(tag,smoke,*,rolling_sources=None):
+def reference_pairs(directory):
+    import csv
+    def records(task):
+        with (directory/('val_'+task+'.csv')).open(encoding='utf-8-sig') as f:
+            return list(csv.DictReader(f))
+    ef = {r['case']:float(np.mean([abs(float(r[str(t)])-float(r['target'])) for t in (80,96,112,128)]))
+          for r in records('ef') if int(r['n'])==5}
+    seg = {}
+    for r in records('seg'):
+        seg.setdefault(r['case'],[]).append(float(r['dice_pp']))
+    if not all(len(v)==2 for v in seg.values()):
+        raise ValueError('Incomplete reference tracings')
+    return dict(ef=ef,seg={k:float(np.mean(v)) for k,v in seg.items()})
+
+
+def run(tag,smoke,*,rolling_sources=None,reference=None):
     paths = sources(tag,smoke) if rolling_sources is None else rolling_sources
     contrasts = None if rolling_sources is None else [('RS','RR')]
+    if reference is not None:
+        if not verify_done(reference) or len(paths)!=1:
+            raise ValueError('One new probe and sealed archived controls required')
+        candidate = next(iter(paths))
+        contrasts = [(candidate,base) for base in ('E0','AR400')]
     cfg,data = develop(smoke)
     name = safe_name(tag)+('_smoke' if smoke else '')
     root = ec.ROOT/'result'/name/'probes'
@@ -281,6 +301,13 @@ def run(tag,smoke,*,rolling_sources=None):
                       init={t:signature(init(t,'cpu')) for t in ('ef','seg')},
                       recipe='natural frozen FP32; one unaugmented view; EF C0 FIFO L1 pp through 128, patch linear soft Dice pp; AdamW .001 wd .01 clip1 batch64 epochs30 patience6')
         locks,pairs = {},{}
+        if reference is not None:
+            common['reference_seal'] = file_hash(reference/'DONE.json')
+            for _,base in contrasts:
+                prior = read(reference/base/'protocol.json')
+                if any(common[k]!=prior[k] for k in ('datasets','init','seed','recipe','smoke')):
+                    raise ValueError('Unmatched probe data or initialization')
+                pairs[base] = reference_pairs(reference/base)
         files = []
         for arm,path in paths.items():
             out,ckpt = root/arm,save/arm
@@ -303,7 +330,10 @@ def run(tag,smoke,*,rolling_sources=None):
             del va,model
             files.extend(arm+'/'+item for item in ['val.json','val_ef.csv','val_seg.csv','ef.csv','seg.csv','protocol.json','lock.json'])
         dev = compare(pairs,contrasts)
-        if rolling_sources is None:
+        if reference is not None:
+            decision = dict(contrasts=dev,meets_E0=passes(dev[candidate+'-E0']),
+                            meets_AR400=passes(dev[candidate+'-AR400']))
+        elif rolling_sources is None:
             decision = dict(contrasts=dev,meets_E0=passes(dev['EC-E0']),meets_AR400=passes(dev['EC-AR400']))
         else:
             decision = dict(contrasts=dev,meets_RR=passes(dev['RS-RR']))
@@ -319,8 +349,13 @@ def run(tag,smoke,*,rolling_sources=None):
                 pairs[arm] = score(cache,save/arm,locks[arm],root/arm,'test')
                 del cache
                 files.append(arm+'/test.json')
-            write_json(root/'test_pairs.json',compare(pairs,contrasts))
-            files.extend(['test_pairs.json','TEST_LOCK.json'])
+            if reference is None:
+                write_json(root/'test_pairs.json',compare(pairs,contrasts))
+                files.append('test_pairs.json')
+            else:
+                write_json(root/'test_reference.json',{base:read(reference/base/'test.json') for _,base in contrasts})
+                files.append('test_reference.json')
+            files.append('TEST_LOCK.json')
         mark_done(root,files)
 
 

@@ -100,12 +100,34 @@ class ForwardTemporalMAE(FinalTemporalMAE):
                 self.temporal_writer = TemporalWriter(self.embed_dim, self.token_grid[0],
                                                       int(config.get('temporal_writer_width', 96)))
         self.asymmetric_mask = bool(config.get('asymmetric_mask', False))
+        self.anchor_tube = bool(config.get('anchor_tube', False))
+        self.trend_slot = bool(config.get('trend_slot', False))
+        if self.anchor_tube or self.trend_slot:
+            if (self.anchor_tube and self.trend_slot or self.asymmetric_mask or
+                    self.forward_variant!='mid_read' or self.research_mask!='tube' or self.token_grid[0]!=8):
+                raise ValueError('EM and ES2 are independent fixed eight-tubelet A-R experiments')
+            if self.anchor_tube and (self.token_grid[1:]!=(14,14) or self.visible_spatial_tokens(0)!=19):
+                raise ValueError('EM requires 19 visible positions on a 14x14 grid')
         if self.asymmetric_mask:
             keep = super().visible_spatial_tokens(0)
             delta = keep//2
             if (self.forward_variant != 'mid_read' or self.research_mask != 'tube' or
                     delta < 1 or keep+delta >= self.token_grid[1]*self.token_grid[2]):
                 raise ValueError('Asymmetric masking requires an A-R tube mask with two valid budgets')
+
+    @property
+    def memory_slots(self):
+        return 2 if getattr(self,'trend_slot',False) else super().memory_slots
+
+    def reconstruction_mask(self,batch,device,clip_index,order,*,asymmetric=True):
+        if not self.anchor_tube:
+            return super().reconstruction_mask(batch,device,clip_index,order,asymmetric=asymmetric)
+        if not 0<=clip_index<4:
+            raise ValueError('EM supports up to four L16 segments')
+        start = 9+10*clip_index
+        visible = torch.cat([order[:,:9],order[:,start:start+10]],1)
+        mask = torch.ones_like(order,dtype=torch.bool).scatter_(1,visible,False)
+        return mask[:,None].expand(-1,8,-1).flatten(1)
 
     def visible_spatial_tokens(self, clip_index, *, asymmetric=True):
         keep = super().visible_spatial_tokens(clip_index)
@@ -130,6 +152,12 @@ class ForwardTemporalMAE(FinalTemporalMAE):
         return tokens, tokens
 
     def write_summary(self, encoded, mask, valid, previous):
+        if self.trend_slot:
+            # Tube masking and unmasked streaming both preserve time-major order.
+            h = encoded.reshape(len(encoded),8,-1,self.embed_dim).mean(2)
+            odd = torch.arange(1,16,2,device=h.device,dtype=h.dtype)
+            q = (h*odd[None,:,None]).sum(1)/64
+            return torch.stack((h.mean(1),q),1)
         if self.forward_variant == 'mid_temporal_write':
             return self._call(self.temporal_writer, encoded, mask, valid)
         if self.forward_variant != 'content_write':
