@@ -45,9 +45,9 @@ def objective(head, cache, ids, phase, arm):
     raise ValueError(arm)
 
 
-def decide(full, groups):
+def decide(full, groups, arms=ARMS):
     result = {}
-    for arm in ARMS:
+    for arm in arms:
         def delta(group, key):
             metric = groups[group][key]
             return metric[arm] - metric['JR']
@@ -59,7 +59,7 @@ def decide(full, groups):
         ok = (min(primary) <= -.03 and max(primary) <= .01 and changes['first'] <= .05
               and changes['low'] <= .10 and changes['high'] <= .05)
         result[arm] = dict(delta=changes, candidate=bool(ok))
-    eligible = [k for k in ARMS if result[k]['candidate']]
+    eligible = [k for k in arms if result[k]['candidate']]
     return dict(split='val', arms=result, selected=min(
         eligible, key=lambda k: result[k]['delta']['instant'], default=None))
 

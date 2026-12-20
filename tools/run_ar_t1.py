@@ -187,30 +187,36 @@ def mirror(net, heads, x):
     return dict(max_abs_pp=worst, frames=x.size(1), mask_disagreements=0, live_bytes=7940)
 
 
-def assemble(records, keep_rows):
+def assemble(records, keep_rows, arms=t1.ARMS, compare_heads=False):
+    systems = ('JR', *arms)
     lengths = np.array([n for _, n, _, _ in records])
     target = np.array([label for _, _, label, _ in records])
-    y = {k: np.full((len(records), max(13, lengths.max()//16-3)), np.nan) for k in SYSTEMS}
+    y = {k: np.full((len(records), max(13, lengths.max()//16-3)), np.nan) for k in systems}
     table = []
     if len({r[0] for r in records}) != len(records):
         raise ValueError('Duplicate case')
     for i, (case, n, label, seq) in enumerate(records):
         count = n//16-3
-        for k in SYSTEMS:
+        for k in systems:
             if len(seq[k]) != count:
                 raise ValueError('Missing or padded read')
             y[k][i, :count] = seq[k]
         if keep_rows:
             table.extend(dict(case=case, nframes=n, target=label, end=64+16*t,
-                              **{k: seq[k][t] for k in SYSTEMS}) for t in range(count))
-    full = {k: ar_jc.full_video(y, target, lengths, je.paired, ('JR', k)) for k in t1.ARMS}
-    groups = {str(t): je.groups(dict(y, parent=y['JR']), target, t, [(k, 'JR') for k in t1.ARMS])
+                              **{k: seq[k][t] for k in systems}) for t in range(count))
+    full = {k: ar_jc.full_video(y, target, lengths, je.paired, ('JR', k)) for k in arms}
+    contrasts = [(k, 'JR') for k in arms]
+    if compare_heads:
+        base, new = arms
+        full[new+'-'+base] = ar_jc.full_video(y, target, lengths, je.paired, arms)
+        contrasts.append((new, base))
+    groups = {str(t): je.groups(dict(y, parent=y['JR']), target, t, contrasts)
               for t in (128, 192, 256)}
     return full, groups, table
 
 
 @torch.no_grad()
-def evaluate(net, heads, data, anchor, dest, split, locks, smoke):
+def evaluate(net, heads, data, anchor, dest, split, locks, smoke, *, compare_heads=False):
     if split not in ('val', 'test') or (split == 'test' and (smoke or
             not (dest/'decision.json').is_file() or read(dest/'TEST_LOCK.json')['heads'] != locks)):
         raise ValueError('Formal locks required')
@@ -222,7 +228,7 @@ def evaluate(net, heads, data, anchor, dest, split, locks, smoke):
         rows0.extend(js.rows_for(batch, out['JR'], masks))
         for j, sample in enumerate(batch):
             if sample['ef'] is not None:
-                seq = {k: out[k][j].tolist() for k in SYSTEMS}
+                seq = {k: out[k][j].tolist() for k in ('JR', *heads)}
                 records.append((jm.opaque(sample['patient']), sample['nframes'], sample['ef'], seq))
         if i % 128 == 0 or i+8 >= len(data):
             print(split, i+len(batch), len(data), round(time.perf_counter()-start, 1), flush=True)
@@ -232,17 +238,17 @@ def evaluate(net, heads, data, anchor, dest, split, locks, smoke):
     expected = (1279, 1131, 1288, 2576) if split == 'val' else (1267, 1104, 1276, 2552)
     if sizes != tuple(count[k] for k in ('ef', 'ef128', 'seg', 'targets')) or (not smoke and sizes != expected):
         raise ValueError('Coverage mismatch')
-    full, groups, table = assemble(records, split == 'val')
+    full, groups, table = assemble(records, split == 'val', tuple(heads), compare_heads)
     report = dict(full_video=full, prefix_cohorts=groups, coverage=count, seconds=time.perf_counter()-start,
                   shared_seg={k: v for k, v in stats.items() if k.startswith('dice') or k in ('patients','source_frames')})
     if split == 'val':
         report['replay'] = jn.replay(table, [r for r in rows0 if r['view'] == 'seg'], smoke)
         if not smoke:
-            for k in t1.ARMS:
+            for k in heads:
                 if abs(groups['128']['all']['M'][k] - locks[k]['M']) > 1e-4:
                     raise ValueError('Locked M128 does not replay')
             csv_rows(dest/'val_ef.csv', table)
-            lock_selection(dest/'decision.json', t1.decide(full, groups['128']))
+            lock_selection(dest/'decision.json', t1.decide(full, groups['128'], tuple(heads)))
     write_json(dest/(split+'.json'), report)
 
 
@@ -285,20 +291,20 @@ COMMON = ['protocol.json','runtime.json','baseline.json','mirror.json','val.json
 FORMAL = COMMON + ['val_ef.csv','val_shift7.json','decision.json','TEST_LOCK.json','test.json','training.png']
 
 
-def archive(dest):
-    if not verify_done(dest) or set(read(dest/'DONE.json')) != set(FORMAL):
+def archive(dest, files=FORMAL):
+    if not verify_done(dest) or set(read(dest/'DONE.json')) != set(files):
         raise ValueError('Expected sealed formal results only')
     target = dest.parent/(dest.name+'_pure.tgz')
     if not target.exists():
         tmp = target.with_suffix('.tmp')
         with tarfile.open(tmp, 'w:gz') as tar:
-            for name in [*FORMAL, 'DONE.json']:
+            for name in [*files, 'DONE.json']:
                 if (dest/name).is_symlink():
                     raise ValueError('Unexpected link')
                 tar.add(dest/name, arcname=name, recursive=False)
         tmp.replace(target)
     with tarfile.open(target, 'r:gz') as tar:
-        if sorted(tar.getnames()) != sorted([*FORMAL, 'DONE.json']):
+        if sorted(tar.getnames()) != sorted([*files, 'DONE.json']):
             raise ValueError('Unexpected payload')
         for member in tar:
             if not member.isfile() or hashlib.sha256(tar.extractfile(member).read()).hexdigest() != file_hash(dest/member.name):
@@ -306,15 +312,15 @@ def archive(dest):
     print(file_hash(target), target, flush=True)
 
 
-def formal_test(cfg, exp, net, heads, anchor, dest, locks, ckpt):
+def formal_test(cfg, exp, net, heads, anchor, dest, locks, ckpt, *, arms=t1.ARMS, compare_heads=False):
     sealed = read(dest/'TEST_LOCK.json')
-    if (set(locks) != set(t1.ARMS) or read(dest/'protocol.json')['smoke']
+    if (set(locks) != set(arms) or read(dest/'protocol.json')['smoke']
             or sealed != dict(JR=read(dest/'protocol.json')['JR']['JR'], heads=locks)
             or not (dest/'decision.json').exists() or not (dest/'val.json').exists()
-            or any(file_hash(ckpt/(k+'.pt')) != locks[k]['sha256'] for k in t1.ARMS)):
+            or any(file_hash(ckpt/(k+'.pt')) != locks[k]['sha256'] for k in arms)):
         raise ValueError('Holdout blocked')
     if not (dest/'test.json').exists():
-        evaluate(net, heads, jm.heldout(cfg, exp), anchor, dest, 'test', locks, False)
+        evaluate(net, heads, jm.heldout(cfg, exp), anchor, dest, 'test', locks, False, compare_heads=compare_heads)
 
 
 def run(tag, cfg, p, path, bundle, dest, ckpt):
