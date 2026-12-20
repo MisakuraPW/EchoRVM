@@ -248,9 +248,9 @@ def score(cache,ckpt,locks,dest,split):
     return pairs
 
 
-def compare(results):
+def compare(results,contrasts=None):
     output = {}
-    for name,base in [('EC','E0'),('EC','AR400'),('E0','AR400')]:
+    for name,base in contrasts or [('EC','E0'),('EC','AR400'),('E0','AR400')]:
         item = {}
         for task in ('ef','seg'):
             a,b = results[name][task],results[base][task]
@@ -266,8 +266,9 @@ def passes(d):
     return (m<=-.05 and dice>=-.10) or (dice>=.10 and m<=.05)
 
 
-def run(tag,smoke):
-    paths = sources(tag,smoke)
+def run(tag,smoke,*,rolling_sources=None):
+    paths = sources(tag,smoke) if rolling_sources is None else rolling_sources
+    contrasts = None if rolling_sources is None else [('RS','RR')]
     cfg,data = develop(smoke)
     name = safe_name(tag)+('_smoke' if smoke else '')
     root = ec.ROOT/'result'/name/'probes'
@@ -301,8 +302,11 @@ def run(tag,smoke):
                 raise ValueError('Frozen model changed')
             del va,model
             files.extend(arm+'/'+item for item in ['val.json','val_ef.csv','val_seg.csv','ef.csv','seg.csv','protocol.json','lock.json'])
-        dev = compare(pairs)
-        decision = dict(contrasts=dev,meets_E0=passes(dev['EC-E0']),meets_AR400=passes(dev['EC-AR400']))
+        dev = compare(pairs,contrasts)
+        if rolling_sources is None:
+            decision = dict(contrasts=dev,meets_E0=passes(dev['EC-E0']),meets_AR400=passes(dev['EC-AR400']))
+        else:
+            decision = dict(contrasts=dev,meets_RR=passes(dev['RS-RR']))
         lock_selection(root/'decision.json',decision)
         files.append('decision.json')
         if not smoke:
@@ -315,7 +319,7 @@ def run(tag,smoke):
                 pairs[arm] = score(cache,save/arm,locks[arm],root/arm,'test')
                 del cache
                 files.append(arm+'/test.json')
-            write_json(root/'test_pairs.json',compare(pairs))
+            write_json(root/'test_pairs.json',compare(pairs,contrasts))
             files.extend(['test_pairs.json','TEST_LOCK.json'])
         mark_done(root,files)
 
