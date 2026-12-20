@@ -35,16 +35,22 @@ def read(head, desc, history, retain, *, shares=None):
     if not retain:
         return head(desc,0)*100,None
     x,a = scores(head,desc)
+    # Apply redundancy only to the current vote, never to the retiring accumulator.
+    vote = history
+    learned = hasattr(head,'rho_logit')
+    if learned and history is not None:
+        vote = history._replace(log_z=history.log_z-torch.log1p(
+            (history.count-1)*head.rho_logit.sigmoid()))
     if shares is not None:
         # Before retirement: only the mass already outside this read's four slots.
         with torch.no_grad():
             if history is None:
                 shares.append(a.new_zeros(len(a)))
             else:
-                old = history.log_z if retain=='all' else history.log_z-math.log(history.count)
+                old = vote.log_z if learned or retain=='all' else history.log_z-math.log(history.count)
                 shares.append(torch.sigmoid(old-a.logsumexp(1)).flatten())
     # True is JE (average old mass); 'all' is JA (each retired slot keeps its full mass).
-    h,_ = merge(x,a,history,balance=retain!='all')
+    h,_ = merge(x,a,vote,balance=not learned and retain!='all')
     # Prepare the retiring slot for the NEXT read only. No overlapping window is summed twice.
     mean,mass = merge(x[:,:16],a[:,:16],history)
     pending = History(mean,mass,1 if history is None else history.count+1)

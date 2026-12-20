@@ -58,6 +58,9 @@ class Stream:
         return _storage_bytes(tensors)
 
     def history(self):
+        if self.h is not None and hasattr(self.head,'rho_logit'):
+            return Summary(self.h.mean,self.h.mass-torch.log1p(
+                (self.count-1)*self.head.rho_logit.sigmoid()))
         if self.h is None or not self.balanced:
             return self.h
         return Summary(self.h.mean,self.h.mass-math.log(self.count))
@@ -104,7 +107,10 @@ class Stream:
             a = self.head.score(x)
             def pool(n):
                 return Summary((x[:,:n]*a[:,:n].softmax(1)).sum(1),a[:,:n].logsumexp(1))
-            out = merge(pool(64),self.history())
+            recent,history = pool(64),self.history()
+            if hasattr(self.head,'record_mass'):
+                self.head.record_mass(self.count,recent,history)
+            out = merge(recent,history)
             self.retire(pool(16))
         if out is not None and hasattr(self.head,'regress_moments'):
             if self.mode!='projected':

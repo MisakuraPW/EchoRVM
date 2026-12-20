@@ -31,7 +31,7 @@ SYSTEMS = ('parent','cumulative',*ARMS)
 
 
 def retention(arm):
-    return {'parent':False,'JT':False,'JE':True,'JA':'all','JQ':True}[arm]
+    return {'parent':False,'JT':False,'JE':True,'JA':'all','JQ':True,'JN':True}[arm]
 
 
 def choose(jd,candidate,anchor):
@@ -193,7 +193,11 @@ def fit(net,tr,val,arm,dest,ckpt,protocol):
     # There are no explicit history-type tokens in C0; do not decay this dormant parameter.
     head.history_type.requires_grad_(False)
     params = [p for p in head.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(params,lr=1e-5,weight_decay=.01)
+    groups = params
+    if arm=='JN':
+        groups = [dict(params=[p for p in params if p is not head.rho_logit]),
+                  dict(params=[head.rho_logit],lr=protocol['rho_lr'],weight_decay=0.)]
+    opt = torch.optim.AdamW(groups,lr=1e-5,weight_decay=.01)
     history,best,bad = [],None,0
     last = ckpt/(arm+'_last.pt')
     if last.exists():
@@ -212,6 +216,7 @@ def fit(net,tr,val,arm,dest,ckpt,protocol):
         start = time.perf_counter()
         order,views = epoch_order(n,epoch)
         total = 0.
+        rho_grad = 0.
         head.train()
         for step,ids in enumerate(order.split(32),1):
             lengths = [tr['lengths'][i] for i in ids.tolist()]
@@ -219,6 +224,8 @@ def fit(net,tr,val,arm,dest,ckpt,protocol):
             opt.zero_grad(set_to_none=True)
             loss = je.patient_loss(head,x,lengths,tr['target'][ids],retain)
             loss.backward()
+            if arm=='JN' and head.rho_logit.grad is not None:
+                rho_grad += float(head.rho_logit.grad.abs())
             norm = torch.nn.utils.clip_grad_norm_(params,1.,error_if_nonfinite=True)
             opt.step()
             if step==1 and (not norm>0 or any(p.grad is None for p in params)):
@@ -228,6 +235,10 @@ def fit(net,tr,val,arm,dest,ckpt,protocol):
                 print(arm,epoch,step,float(loss),float(norm),flush=True)
         elapsed = time.perf_counter()-start
         row = metrics(predictions(head.eval(),val,retain),y)
+        if arm=='JN':
+            if not rho_grad>0:
+                raise ValueError('No gradient for history discount')
+            row.update(rho=float(head.rho_logit.detach().sigmoid()),abs_grad_sum=rho_grad)
         history.append(dict(epoch=epoch,loss=total/n,train_seconds=elapsed,
                             seconds=time.perf_counter()-start,updates=step,augmented=int(views.sum()),**row))
         print(arm,history[-1],flush=True)
