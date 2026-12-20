@@ -16,10 +16,10 @@ from utils.final_temporal_data import _load_manifest
 OLD = 'd95e2e52e7550862b1de938a22109552b0f2e53a90e5fac299d09effc9ac97f3'
 
 
-def extent(n,targets,ef,train):
+def extent(n,targets,ef,train,*,max_clips=8):
     if n<1 or (not targets and not ef) or (ef and n<64) or any(t<0 or t>=n for t in targets):
         raise ValueError('Invalid joint coverage')
-    end = max(max(targets,default=-1)+1,min(n//16,8)*16 if ef else 0) if train else n
+    end = max(max(targets,default=-1)+1,min(n//16,max_clips)*16 if ef else 0) if train else n
     padded = (end+15)//16*16
     return min(n,padded),max(0,padded-n)
 
@@ -53,7 +53,7 @@ class Union(NaturalVideos):
                     seg=sum(bool(r[1]) for r in self.records))
 
 
-def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_reader=None):
+def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_reader=None,max_clips=8):
     """Pack by length. Retirement only drops completed cines at the end of the active batch."""
     if frame_refiner is not None and not dense:
         raise ValueError('Frame correction must process every arrival')
@@ -103,7 +103,7 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
         if len(fifo)==4:
             # A partial final clip has a valid segmentation prefix but is not a real EF read.
             valid = [(r,i) for r,i in enumerate(live) if start+16<=samples[i]['nframes']
-                     and samples[i]['ef'] is not None and (dense or start<128)]
+                     and samples[i]['ef'] is not None and (dense or start<16*max_clips)]
             if valid:
                 cache = torch.cat([z[:k] for z in fifo],1)
                 desc = cache[[r for r,_ in valid]]
@@ -118,12 +118,12 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
     return [torch.stack(v) if v else None for v in pred],logits
 
 
-def parts(samples,pred,logits):
+def parts(samples,pred,logits,*,max_clips=8):
     errors = []
     seg = [s for s in samples if s['targets']]
     for s,y in zip(samples,pred,strict=True):
         if s['ef'] is not None:
-            if y is None or len(y)!=min(s['nframes']//16,8)-3:
+            if y is None or len(y)!=min(s['nframes']//16,max_clips)-3:
                 raise ValueError('Invalid training read count')
             errors.append((y-s['ef']).abs().mean())
     return (torch.stack(errors).mean() if errors else None,objective(logits,seg) if seg else None)

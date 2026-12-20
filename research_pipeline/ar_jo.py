@@ -10,12 +10,12 @@ from .artifacts import digest
 from utils.final_temporal_data import _rng, _close, _trace_mask, _prepare_video, read_echo_input
 
 
-def count(n, ef):
-    return max(0,min(8,n//16)-3) if ef else 0
+def count(n, ef, max_clips=8):
+    return max(0,min(max_clips,n//16)-3) if ef else 0
 
 
-def shifted(patient,n,targets,ef,epoch):
-    keep = min(8,n//16)*16 if ef else 0
+def shifted(patient,n,targets,ef,epoch,max_clips=8):
+    keep = min(max_clips,n//16)*16 if ef else 0
     u = min(15,min(targets,default=15),n-keep)
     phase = int(digest([42,'origin-phase',patient])[:8],16)%2
     if u<1 or (epoch+phase)%2==0:
@@ -23,18 +23,18 @@ def shifted(patient,n,targets,ef,epoch):
     return int(_rng(42,'origin-uniform',patient,epoch).integers(1,u+1))
 
 
-def span(n,targets,ef,s,train):
+def span(n,targets,ef,s,train,max_clips=8):
     adjusted = tuple(t-s for t in targets)
-    real,pad = js.extent(n-s,adjusted,ef,train)
-    if (s<0 or (pad and s+real!=n) or count(real,ef)!=count(n,ef)
+    real,pad = js.extent(n-s,adjusted,ef,train,max_clips=max_clips)
+    if (s<0 or (pad and s+real!=n) or count(real,ef,max_clips)!=count(n,ef,max_clips)
             or any(t>=real for t in adjusted)):
         raise ValueError('Lost an EF report, a trace or EOS')
     return adjusted,real,pad
 
 
-def sample(base,i,s,train,targets,ef):
+def sample(base,i,s,train,targets,ef,max_clips=8):
     c = base.cases[i]
-    times,real,pad = span(c['frames'],targets,ef is not None,s,train)
+    times,real,pad = span(c['frames'],targets,ef is not None,s,train,max_clips)
     path = Path(c['path'])
     if path.stat().st_size!=c['source_bytes'] or path.stat().st_mtime_ns!=c['source_mtime_ns']:
         raise ValueError('Changed source')
@@ -64,11 +64,16 @@ def sample(base,i,s,train,targets,ef):
 
 
 class Origins(torch.utils.data.Dataset):
-    def __init__(self, base):
+    def __init__(self, base,max_clips=8):
         if not base.train:
             raise ValueError('Alternating origins apply to TRAIN only')
         self.base = base
+        self.max_clips = max_clips
         self.records,self.labels,self.cases = base.records,base.labels,base.cases
+        if max_clips!=8:
+            self.records = [(key,targets,*js.extent(self.cases[i]['frames'],targets,self.labels[i] is not None,
+                                                    True,max_clips=max_clips))
+                            for i,(key,targets,_,_) in enumerate(base.records)]
 
     def __len__(self):
         return len(self.base)
@@ -78,13 +83,13 @@ class Origins(torch.utils.data.Dataset):
 
     def start(self,i,epoch):
         case,targets,_,_ = self.records[i]
-        return shifted(case,self.cases[i]['frames'],targets,self.labels[i] is not None,epoch)
+        return shifted(case,self.cases[i]['frames'],targets,self.labels[i] is not None,epoch,self.max_clips)
 
     def __getitem__(self,i):
         s = self.start(i,self.base.epoch.value)
-        if not s:
+        if not s and self.max_clips==8:
             return self.base[i]
-        return sample(self.base,i,s,True,self.records[i][1],self.labels[i])
+        return sample(self.base,i,s,True,self.records[i][1],self.labels[i],self.max_clips)
 
     def audit(self,epoch):
         starts = []
@@ -92,9 +97,9 @@ class Origins(torch.utils.data.Dataset):
         for i,(_,targets,_,_) in enumerate(self.records):
             n,ef = self.cases[i]['frames'],self.labels[i] is not None
             s = self.start(i,epoch)
-            times,real,_ = span(n,targets,ef,s,True)
+            times,real,_ = span(n,targets,ef,s,True,self.max_clips)
             starts.append(s)
-            reads += count(real,ef)
+            reads += count(real,ef,self.max_clips)
             traces += len(times)
         if traces!=self.base.stats()['targets']:
             raise ValueError('Coverage changed')
