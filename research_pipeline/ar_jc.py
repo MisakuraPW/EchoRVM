@@ -108,6 +108,12 @@ class Stream:
             def pool(n):
                 return Summary((x[:,:n]*a[:,:n].softmax(1)).sum(1),a[:,:n].logsumexp(1))
             recent,history = pool(64),self.history()
+            if hasattr(self.head,'revision') and history is not None:
+                from .ar_je import revised_mass
+                if self.mode!='projected' or self.balanced:
+                    raise ValueError('JR projected history required')
+                history = Summary(history.mean,revised_mass(self.head,z,self.pos[:,:16],
+                                  history.mean,history.mass,self.count))
             if hasattr(self.head,'record_mass'):
                 self.head.record_mass(self.count,recent,history)
             out = merge(recent,history)

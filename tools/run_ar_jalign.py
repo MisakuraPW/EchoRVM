@@ -22,7 +22,7 @@ SOURCE = jr.ROOT/'ckpt'/BASE.name/'JR.pt'
 ARMS = ('JR','JAlign')
 
 
-def plan(tag,smoke):
+def plan(tag,smoke,variant='JAlign'):
     if (not verify_done(BASE) or file_hash(SOURCE)!=align.SOURCE
             or read(BASE/'TEST_LOCK.json')['JR']!=align.SOURCE):
         raise ValueError('JR not locked')
@@ -33,20 +33,27 @@ def plan(tag,smoke):
     cfg.update(adapter='research_pipeline.ar_jalign:build',
                run=dict(root=str(ROOT),tag=tag+('_smoke' if smoke else '')),
                stages=[dict(id='JAlign',kind='joint',mode='finetune',source=str(SOURCE),
-                            anchor=anchor,reference_seal=file_hash(BASE/'DONE.json'))])
+                            anchor=anchor,variant=variant,reference_seal=file_hash(BASE/'DONE.json'))])
     cfg['training'].update(epochs=1 if smoke else 6,patience=None if smoke else 3,
                            lr=1e-6,effective_batch=4 if smoke else 16,
                            save_epochs=[],checkpoint_every=10,tensorboard=False)
     cfg['runtime'].update(batch_candidates=[2,4,8],thread_candidates=[2],checkpoint_candidates=[False],
                           probe_updates=3,probe_warmup_updates=1,min_free_gb=8)
+    if variant!='JAlign':
+        cfg['training']['patience'] = None
     return validate(cfg)
 
 
 def probe(exp):
     net = exp.model.eval()
     exp.train.set_epoch(0)
+    def eligible(i):
+        r = exp.train[i]
+        a,b = r['targets']
+        return b//16*16-32<=a<b//16*16 and (r['mask'].flatten(1).sum(1)>0).all()
     i = next(i for i,(_,ts,n,_) in enumerate(exp.train.records)
-             if exp.train.labels[i] is not None and ts and 128<=n<=224)
+             if exp.train.labels[i] is not None and ts and 128<=n<=224 and exp.train.cases[i]['frames']>=128
+             and (not hasattr(net,'carry') or eligible(i)))
     sample = [exp.train[i]]
     reader = align.FullMass(trace=True)
     pred,logits = align.stream(net,sample,reader,recompute=True)
@@ -64,6 +71,10 @@ def probe(exp):
     opt = torch.optim.AdamW(exp.optimizer_groups(),weight_decay=.01)
     selected = {k:next(p for p in getattr(net,k).parameters() if p.requires_grad and p.ndim>=2)
                 for k in ('backbone','ef','seg','refiner')}
+    if hasattr(net,'carry'):
+        selected['carry'] = net.carry[1].weight
+    if hasattr(net.ef,'revision'):
+        selected['revision'] = net.ef.revision
     before = {k:v.detach().clone() for k,v in selected.items()}
     loss = exp.loss(sample)
     loss.backward()
@@ -80,12 +91,16 @@ def probe(exp):
 def bundle(checkpoint,path):
     snap = torch.load(checkpoint,map_location='cpu',weights_only=False)
     base = torch.load(SOURCE,map_location='cpu',weights_only=True)
-    base.update(model=snap['model'],sources=dict(JR=align.SOURCE,JAlign=file_hash(checkpoint)),
-                training='JAlign',epoch=snap['epoch'])
+    clean = {k:v for k,v in snap['model'].items() if not k.startswith('carry.')}
+    if 'ef.revision' in clean:
+        base['version'] = live.REVISION_VERSION
+    base.update(model=clean,sources=dict(JR=align.SOURCE,JAlign=file_hash(checkpoint)),
+                training=path.stem,epoch=snap['epoch'])
     if not path.exists():
         atomic_torch_save(base,path,min_free_gb=6)
     net = live.load(path,'cuda')
-    if not net.ef.full_mass or any(not torch.equal(v.cpu(),snap['model'][k]) for k,v in net.state_dict().items()):
+    if (not net.ef.full_mass or net.state_dict().keys()!=clean.keys()
+            or any(not torch.equal(v.cpu(),clean[k]) for k,v in net.state_dict().items())):
         raise ValueError('Independent deployment reload mismatch')
     return net
 
@@ -156,6 +171,20 @@ def summarize(rows,data,anchor,dest,split,smoke):
                   patient_dice_pp=pair({k:np.array([np.mean(s[p]) for p in patients]) for k,s in scores.items()}),
                   phase_pp={ph:{k:float(np.mean(v)) for k,v in d.items()} for ph,d in phase.items()},
                   paired_order=['JAlign','JR','delta','low','high'])
+    geometry = {}
+    for k in ARMS:
+        relative = {}
+        areas = {p:[] for p in patients}
+        for (p,_),r in seg[k].items():
+            a,b = r['target_pixels'],r['predicted_pixels']
+            if a>0:
+                relative.setdefault(r['phase'],[]).append(100*(b-a)/a)
+            areas[p].append((a,b))
+        eligible = [sorted(pair) for pair in areas.values() if min(t for t,_ in pair)>0 and pair[0][0]!=pair[1][0]]
+        errors = np.array([100*(s/l-ps/max(pl,1)) for (s,ps),(l,pl) in eligible])
+        geometry[k] = dict(n=len(errors),shortening_mae_pp=float(abs(errors).mean()) if len(errors) else None,
+                           phase_relative_bias_pct={ph:float(np.mean(x)) for ph,x in relative.items()})
+    report['mask_geometry_not_EF'] = geometry
     if split=='val' and not smoke:
         old = {(r['case'],int(r['end'])):r for r in jm.table(BASE/'val_ef.csv')}
         table = []
@@ -229,9 +258,12 @@ def endpoint(cfg,smoke):
         file = d['ckpt']/summary['best_file']
         if file_hash(file)!=summary['checkpoints'][file.name]['sha256']:
             raise ValueError('Changed winner')
-        path = d['ckpt']/'JAlign.pt'
+        arm = cfg['stages'][0]['variant']
+        path = d['ckpt']/(arm+'.pt')
         models = dict(JR=live.load(SOURCE,'cuda'),JAlign=bundle(file,path))
         protocol = dict(epoch=summary['selected_epoch'],JR=align.SOURCE,bundle=file_hash(path),
+                        variant=arm,candidate_column='JAlign',
+                        revision=models['JAlign'].ef.revision.tolist() if hasattr(models['JAlign'].ef,'revision') else None,
                         selected=file_hash(file),runner=file_hash(__file__),scope='additional joint adaptation only')
         lock_selection(dest/'protocol.json',protocol)
         manifest = js._load_manifest(cfg['data']['ef_recipe']['data']['manifest'])
@@ -259,9 +291,10 @@ if __name__=='__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('action',choices=['plan','smoke','run'])
     p.add_argument('--tag',type=safe_name,required=True)
+    p.add_argument('--variant',choices=('JAlign',*align.night.ARMS),default='JAlign')
     args = p.parse_args()
     smoke = args.action=='smoke'
-    cfg = plan(args.tag,smoke)
+    cfg = plan(args.tag,smoke,args.variant)
     if args.action=='plan':
         print(cfg)
     else:

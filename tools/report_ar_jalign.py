@@ -29,7 +29,8 @@ def plot(root,output):
         axis.grid(axis='y',alpha=.25)
         axis.set(title=title,xticks=epoch,xlabel='Epoch')
         axis.spines[['right','top']].set_visible(False)
-    fig.suptitle('JAlign  |  joint training and one shared selection')
+    name = read(root/'deployment/protocol.json').get('variant','JAlign')
+    fig.suptitle(name+'  |  joint training and one shared selection')
     fig.savefig(output,dpi=160)
     plt.close(fig)
 

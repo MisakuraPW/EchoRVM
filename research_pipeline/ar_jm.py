@@ -12,6 +12,7 @@ from .ar_jf import Refiner
 
 VERSION = 'JM.JOD-JE-JF.projected.v1'
 FULL_MASS_VERSION = 'JR.JOD-JA-JF.projected.v1'
+REVISION_VERSION = 'JRev.JR.projected.v1'
 
 
 def prune(backbone):
@@ -23,7 +24,7 @@ def prune(backbone):
 
 def load(path,device='cpu'):
     saved = torch.load(path,map_location='cpu',weights_only=True)
-    if saved['version'] not in (VERSION,FULL_MASS_VERSION):
+    if saved['version'] not in (VERSION,FULL_MASS_VERSION,REVISION_VERSION):
         raise ValueError('Unknown stream bundle')
     backbone = ForwardTemporalMAE(**saved['config'])
     prune(backbone)
@@ -36,8 +37,10 @@ def load(path,device='cpu'):
     seg.pos_embed = nn.Parameter(pos)
     net = Joint(backbone,TemporalEFReadout(384),seg)
     net.refiner = Refiner()
+    if saved['version']==REVISION_VERSION:
+        net.ef.revision = nn.Parameter(torch.zeros(3))
     net.load_state_dict(saved['model'],strict=True)
-    net.ef.full_mass = saved['version']==FULL_MASS_VERSION
+    net.ef.full_mass = saved['version']!=VERSION
     return net.eval().requires_grad_(False).to(device)
 
 

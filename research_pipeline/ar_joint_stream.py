@@ -53,7 +53,7 @@ class Union(NaturalVideos):
                     seg=sum(bool(r[1]) for r in self.records))
 
 
-def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_reader=None,max_clips=8):
+def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_reader=None,max_clips=8,state_observer=None):
     """Pack by length. Retirement only drops completed cines at the end of the active batch."""
     if frame_refiner is not None and not dense:
         raise ValueError('Frame correction must process every arrival')
@@ -84,6 +84,8 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
             state,desc,planes = checkpoint(step,x,prev,use_reentrant=False)
         else:
             state,desc,planes = step(x,prev)
+        if state_observer is not None:
+            state_observer(state,start,live)
         fifo.append(desc)
         if dense:
             decoded = net.seg(planes,14)

@@ -3,6 +3,7 @@ import torch
 
 from . import ar_jm as live,ar_jo as jo,ar_joint_stream as js,ar_jf as jf,ar_je as je
 from .artifacts import digest,file_hash
+from . import ar_night as night
 
 SOURCE = '93551b07546033b328f90ce8c53e6cc976124d1b0cca20a96b356a1c605c5112'
 CAP = 12
@@ -27,8 +28,9 @@ class FullMass:
         return y
 
 
-def stream(net,samples,reader=None,recompute=False):
-    return js.forward(net,samples,ef_reader=reader or FullMass(),max_clips=CAP,recompute=recompute)
+def stream(net,samples,reader=None,recompute=False,observer=None):
+    return js.forward(net,samples,ef_reader=reader or FullMass(),max_clips=CAP,recompute=recompute,
+                      state_observer=observer)
 
 
 def pieces(net,samples,pred,logits):
@@ -61,10 +63,17 @@ def accept(full,dm,low,dice,global_dice):
 
 
 class Align(jo.StartStream):
+    arm = 'JAlign'
     def optimizer_groups(self):
-        return [dict(params=[p for p in module.parameters() if p.requires_grad],lr=lr)
+        groups = [dict(params=[p for p in module.parameters() if p.requires_grad
+                              and p is not getattr(self.model.ef,'revision',None)],lr=lr)
                 for module,lr in [(self.model.backbone,1e-6),(self.model.ef,3e-6),
                                   (self.model.seg,3e-6),(self.model.refiner,1e-5)]]
+        if hasattr(self.model.ef,'revision'):
+            groups.append(dict(params=[self.model.ef.revision],lr=.003,weight_decay=0.))
+        if hasattr(self.model,'carry'):
+            groups.append(dict(params=list(self.model.carry.parameters()),lr=1e-4))
+        return groups
 
     def before_epoch(self,epoch,cfg,selection,beat):
         details = super().before_epoch(epoch,cfg,selection,beat)
@@ -73,7 +82,9 @@ class Align(jo.StartStream):
 
     def loss(self,samples):
         recompute = self.recompute or sum(len(s['video']) for s in samples)>640
-        terms = pieces(self.model,samples,*stream(self.model,samples,recompute=recompute))
+        observer = night.Carry(self.model.carry) if hasattr(self.model,'carry') else None
+        pred,z = stream(self.model,samples,recompute=recompute,observer=observer)
+        terms = pieces(self.model,samples,pred,z)
         if self.denominators is not None:
             den, = {self.denominators[int(r['sample_id'])] for r in samples}
         else:
@@ -81,6 +92,12 @@ class Align(jo.StartStream):
         loss = combine(samples,terms,den)
         self.last_metrics = {k:v.detach() if v is not None else loss.new_zeros(())
                              for k,v in zip(('ef','seg','edge'),terms)}
+        aux,count = night.auxiliary(self.arm,observer,samples,pred,z,den)
+        self.last_metrics.update(aux=aux.detach() if aux is not None else loss.new_zeros(()),
+            valid_fraction=loss.new_tensor(count/len(samples)),
+            blurred_fraction=loss.new_tensor(sum(r.get('blurred',-1)>=0 for r in samples)/len(samples)))
+        if aux is not None:
+            loss = loss+aux
         return loss
 
     def evaluate_batch(self,samples,boundaries=False):
@@ -97,14 +114,17 @@ def build(cfg,stage,source,device):
     if not model.ef.full_mass:
         raise ValueError('JR must use unscaled retirement')
     model.requires_grad_(True)
+    arm = stage.get('variant','JAlign')
+    night.attach(model,arm)
     model.ef.history_type.requires_grad_(False)  # Unused by the full-mass head.
     data = cfg['data']
     sm = js._load_manifest(data['seg_recipe']['data']['coverage_manifest'])
     em = js._load_manifest(data['ef_recipe']['data']['manifest'])
     if 'test' in em or 'test' in sm:
         raise ValueError('Unexpected TEST records')
-    train = jo.Origins(js.Union(sm,em,'train',42,data['seg_recipe']['data']['augmentation'],
-                                limit=data.get('patient_cap')),CAP)
+    data_type = night.Recover if arm=='JRecover' else jo.Origins
+    train = data_type(js.Union(sm,em,'train',42,data['seg_recipe']['data']['augmentation'],
+                               limit=data.get('patient_cap')),CAP)
     val = js.Union(sm,em,'val',42,limit=data.get('patient_cap'))
     if {r[0] for r in train.records}&{r[0] for r in val.records}:
         raise ValueError('Split overlap')
@@ -118,5 +138,7 @@ def build(cfg,stage,source,device):
                     loss='.5*(EF L1 pp/4 + raw Dice loss/.08) + independent detached JF edge BCE',
                     origin='alternating JO capped at 12 full EF clips, preserve all later targets')
     exp = Align(model,train,val,'joint',metadata,True,False)
+    exp.arm = arm
+    exp.metadata['variant'] = arm
     exp.native_config = torch.load(source,map_location='cpu',weights_only=True)['config']
     return exp

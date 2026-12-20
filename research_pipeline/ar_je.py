@@ -31,6 +31,20 @@ def merge(x, a, old=None, *, balance=False):
     return h,log_z
 
 
+def revised_mass(head,z,slot,memory,log_z,count):
+    """Compare four disjoint segments using the same oldest-slot positions as H."""
+    if count<2:
+        return log_z
+    x = head.norm(z.reshape(-1,4,16,64)+slot.reshape(1,1,16,64))
+    u = (x*head.score(x).softmax(2)).sum(2)
+    avg = u.mean(1)
+    d = (avg-memory).square().mean(1,keepdim=True)
+    v = (u-avg[:,None]).square().mean((1,2))[:,None]
+    b,w,t = head.revision.unbind()
+    rho = torch.sigmoid(b+w*d/(d+v+1e-6)+t*torch.log1p(d))
+    return log_z-torch.log1p((count-1)*rho)
+
+
 def read(head, desc, history, retain, *, shares=None):
     if not retain:
         return head(desc,0)*100,None
@@ -38,6 +52,11 @@ def read(head, desc, history, retain, *, shares=None):
     # Apply redundancy only to the current vote, never to the retiring accumulator.
     vote = history
     learned = hasattr(head,'rho_logit')
+    if hasattr(head,'revision') and history is not None:
+        if learned or retain!='all':
+            raise ValueError('JRev requires JR full mass')
+        vote = history._replace(log_z=revised_mass(head,head.project(desc),flat_sinusoid(64,64).to(desc)[:,:16],
+                                                   history.mean,history.log_z,history.count))
     if learned and history is not None:
         vote = history._replace(log_z=history.log_z-torch.log1p(
             (history.count-1)*head.rho_logit.sigmoid()))
