@@ -56,6 +56,28 @@ def early_epochs(folders):
                     for arm,v in series.items()})
 
 
+def motion_plot(root,destination):
+    import matplotlib.pyplot as plt
+    history = rows(root/'EP/metrics.csv')
+    stats = read(root/'mechanism.json')['diagnostic']
+    fig,(a,b) = plt.subplots(1,2,figsize=(10,4),layout='constrained')
+    for key,label in [('motion','Prediction'),('zero_motion','Zero'),('fixed_motion','Calibration mean')]:
+        a.plot([int(r['epoch']) for r in history],[float(r['train_'+key]) for r in history],label=label)
+    a.set(xlabel='Epoch',ylabel='Normalized MSE',title='TRAIN: running prediction loss')
+    for offset,label,values in [(-.17,'Initial',stats['calibration']['initial_by_transition']),
+                                (.17,'Final',stats['final_by_transition'])]:
+        b.bar([i+offset for i in (1,2,3)],[r['mse']/r['zero'] for r in values],.34,label=label)
+    b.set(xticks=[1,2,3],xticklabels=['1 to 2','2 to 3','3 to 4'],ylabel='MSE / zero prediction MSE',
+          title='Fixed TRAIN calibration batch')
+    b.axhline(1,color='#606572',ls=':')
+    for axis in (a,b):
+        axis.legend(frameon=False)
+        axis.spines[['right','top']].set_visible(False)
+    fig.suptitle('EP   |   Motion diagnostics on training data only')
+    fig.savefig(destination,dpi=160)
+    plt.close(fig)
+
+
 def plot(root,destination,arms,probes,reference=None):
     import matplotlib
     matplotlib.use('Agg')
@@ -65,7 +87,7 @@ def plot(root,destination,arms,probes,reference=None):
     ax,b,c,d = axes.flat
     for arm,col in zip(arms,colors):
         data = rows((reference if reference and arm=='E0' else root)/arm/'metrics.csv')
-        for axis,name in [(ax,'train_loss'),(b,'frames_per_second')]:
+        for axis,name in [(ax,'train_pixel' if arm=='EP' else 'train_loss'),(b,'frames_per_second')]:
             axis.plot([int(x['epoch']) for x in data],[float(x[name]) for x in data],label=arm,color=col)
     ax.set(title='Masked reconstruction',ylabel='TRAIN loss')
     b.set(title='Training throughput',ylabel='Real frames / second')
@@ -139,12 +161,16 @@ def export(root,dest,rolling,extension=None,reference=None):
         plot(root,tmp/'transfer.png',arms,probes,reference)
         (tmp/'budget.json').write_text(json.dumps(audit,indent=2),encoding='utf-8')
         hashes = {f:sha(root/f) for f in files}
-        hashes.update({f:sha(tmp/f) for f in ('transfer.png','budget.json')})
+        generated = ['transfer.png','budget.json']
+        if extension=='EP':
+            motion_plot(root,tmp/'motion.png')
+            generated.append('motion.png')
+        hashes.update({f:sha(tmp/f) for f in generated})
         (tmp/'SHA256.json').write_text(json.dumps(hashes,indent=2),encoding='utf-8')
         with tarfile.open(dest,'x:gz') as archive:
             for f in files:
                 archive.add(root/f,arcname=f)
-            for f in ('transfer.png','budget.json','SHA256.json'):
+            for f in [*generated,'SHA256.json']:
                 archive.add(tmp/f,arcname=f)
     print(sha(dest),dest)
 
@@ -154,7 +180,7 @@ if __name__=='__main__':
     p.add_argument('root',type=Path)
     p.add_argument('destination',type=Path)
     p.add_argument('--rolling',action='store_true')
-    p.add_argument('--extension',choices=['EM','ES2'])
+    p.add_argument('--extension',choices=['EM','ES2','EP'])
     p.add_argument('--reference',type=Path)
     args = p.parse_args()
     export(args.root,args.destination,args.rolling,args.extension,args.reference)
