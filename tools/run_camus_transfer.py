@@ -24,7 +24,7 @@ from utils.checkpoint import atomic_torch_save
 SOURCE = Path('/root/autodl-fs/outputs_ar_t6/ckpt/ar_t6_20261221/T6.pt')
 T6_HASH = '61c7d5ecee2df544fca89f03930dc44ac8fdba2c402b62544bd5765176834993'
 OUT = Path('/root/autodl-tmp/outputs_cr_camus')
-RATES = dict(backbone=1e-5, ef=3e-5, seg=1e-4, head=4e-4, refiner=1e-4)
+RATES = dict(backbone=1e-5, ef=3e-5, seg=1e-4, head=4e-4, refiner=1e-4, detail=1.e-3)
 SEED = 20261221
 BATCH = 16
 
@@ -39,7 +39,7 @@ def optimizer(net):
         if p.requires_grad:
             group = 'head' if key.startswith('seg.head.') else key.split('.')[0]
             groups[group].append(p)
-    return torch.optim.AdamW([dict(params=g, lr=RATES[k], group=k) for k,g in groups.items()],
+    return torch.optim.AdamW([dict(params=g, lr=RATES[k], group=k) for k,g in groups.items() if g],
                              weight_decay=.01, fused=True)
 
 
@@ -185,7 +185,8 @@ def run(args, out, ckpt):
     torch.set_num_threads(2)
     torch.backends.cuda.matmul.allow_tf32 = True
     cache = args.output/'cache/v1'
-    train_paths, val_paths = [prepare(args.data_root, cache, name, limit=limit, side=args.side)
+    train_paths, val_paths = [prepare(args.data_root, cache, name, limit=limit, side=args.side,
+                                      detail=args.detail)
                               for name,limit in [('training', 16 if args.smoke else None),
                                                  ('validation', 4 if args.smoke else None)]]
     training = Cines(train_paths, 'cuda', args.sampling)
@@ -193,15 +194,16 @@ def run(args, out, ckpt):
     if training.side != args.side or validation.side != args.side:
         raise ValueError('Cache resolution mismatch')
     geometry = fit_train(training) if args.biplane else None
-    net = model(args.source, 'cuda', side=args.side, geometry=geometry)
-    files = [Path(__file__), ROOT/'research_pipeline/camus_biplane.py']
+    net = model(args.source, 'cuda', side=args.side, geometry=geometry, detail=args.detail)
+    files = [Path(__file__), ROOT/'research_pipeline/camus_biplane.py', ROOT/'research_pipeline/camus_detail.py']
     files += sorted((ROOT/'research_pipeline').glob('camus_transfer*.py'))
     protocol = dict(arm='T6_CAMUS_shared', source_sha256=T6_HASH, seed=SEED, smoke=args.smoke,
                     code={p.name:file_hash(p) for p in files}, split=digest(patients(args.data_root)),
                     dev=digest(training.stamps+validation.stamps), train_views=len(train_paths),
                     val_views=len(val_paths), epochs=1 if args.smoke else 50, patience=12,
                     optimizer='AdamW, wd=0.01, warmup 3 epochs, cosine to 5%, clip norm 1, bf16',
-                    rates=RATES, effective_views=BATCH, classes=['background','LV','MYO','LA'],
+                    rates={k:v for k,v in RATES.items() if k!='detail' or args.detail},
+                    effective_views=BATCH, classes=['background','LV','MYO','LA'],
                     sampling=args.sampling, side=args.side,
                     input=f'stored half-cine; fit {args.side}; L16; separate view states; ' + (
                         'linear, endpoint-preserving 32 positions in stored order' if args.sampling=='phase32'
@@ -218,6 +220,11 @@ def run(args, out, ckpt):
                         primary='joint_biplane = 0.5 mean_views + 0.5 shape',
                         loss='seg as T6_CAMUS_shared + (smoothL1(view) + smoothL1(joint_biplane))/40, beta=2',
                         selection='minimum VAL joint_biplane MAE pp + 0.5*(100-macro 112 Dice %), earliest tie')
+    if args.detail:
+        protocol.update(arm=protocol['arm']+'_detail', detail=True,
+                        detail_parameters=sum(p.numel() for p in net.detail.parameters()),
+                        detail_input='112 video; aligned 224 first/last image, stored order; one shared encoder',
+                        segmentation_loss='0.25 * 112 loss + 0.75 * 224 loss, same foreground Dice + 0.3 CE')
     if (out/'protocol.json').exists() and read(out/'protocol.json') != protocol:
         raise ValueError('Existing run differs; use a new tag')
     write_json(out/'protocol.json', protocol)
@@ -233,7 +240,8 @@ def run(args, out, ckpt):
     write_json(out/'validation.json', val)
     names = ['protocol.json','runtime.json','history.csv','training.png','VAL_LOCK.json','validation.json']
     if not args.smoke:
-        paths = prepare(args.data_root, cache, 'testing', lock=out/'VAL_LOCK.json', side=args.side)
+        paths = prepare(args.data_root, cache, 'testing', lock=out/'VAL_LOCK.json',
+                        side=args.side, detail=args.detail)
         test = evaluate(net, Cines(paths, 'cuda', args.sampling), micro, native=True)
         if test['patients'] != 50 or test['native']['all']['frames'] != 200:
             raise RuntimeError('Incomplete official test coverage')
@@ -254,10 +262,13 @@ def main():
     p.add_argument('--sampling', choices=('native', 'phase32'), default='native')
     p.add_argument('--side', type=int, choices=(112, 160), default=112)
     p.add_argument('--biplane', action='store_true', help='Train views as pairs and couple EF to predicted contours')
+    p.add_argument('--detail', action='store_true', help='Refine segmentation on aligned 224-pixel images')
     p.add_argument('--smoke', action='store_true', help='Development subset; never read TEST images or labels')
     args = p.parse_args()
     if not re.fullmatch('[a-zA-Z0-9_-]+', args.tag):
         p.error('Invalid tag')
+    if args.detail and args.side != 112:
+        p.error('--detail requires --side 112')
     name = args.tag + ('_smoke' if args.smoke else '')
     out, ckpt = args.output/'result'/name, args.output/'ckpt'/name
     with run_lock(out):

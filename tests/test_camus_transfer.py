@@ -112,6 +112,38 @@ class TransferTests(unittest.TestCase):
         logits = torch.nn.functional.one_hot(torch.from_numpy(small).long(), 4).movedim(-1, 1).float()
         np.testing.assert_array_equal(metrics.native_masks(logits, (320,160)), masks)
 
+    def test_detail_alignment_zero_residual_and_gradients(self):
+        detail = cr.ContourDetail()
+        low = torch.randn(4, 4, 16, 16, requires_grad=True)
+        frame = torch.rand(4, 32, 32)
+        out = detail(frame, low)
+        expected = torch.nn.functional.interpolate(low, scale_factor=2, mode='bilinear', align_corners=False)
+        torch.testing.assert_close(out, expected)
+        out.square().mean().backward()
+        self.assertGreater(float(detail.exit[-1].weight.grad.norm()), 0)
+        self.assertGreater(float(low.grad.norm()), 0)
+        with self.assertRaises(ValueError):
+            detail(frame[:2], low)
+        y = torch.zeros(2, 2, 16, 16, dtype=torch.uint8)
+        y[:, 0, 7, 5] = 1
+        y[:, 1, 8, 6] = 3
+        high = y.repeat_interleave(2, 2).repeat_interleave(2, 3)
+        high[1,1,31,31] = 2
+        with patch.object(torch, 'randint', return_value=torch.tensor([[-2,1],[2,-1]])):
+            _, gt, im2, gt2 = cr.translate(y.float(),y,high.float(),high)
+        torch.testing.assert_close(gt2.float(), im2)
+        torch.testing.assert_close(gt[0], gt2[0,:,::2,::2])
+        torch.testing.assert_close(gt[1], y[1])
+        torch.testing.assert_close(gt2[1], high[1])
+
+    def test_detail_original_grid_letterbox(self):
+        # Odd letterbox width must be scaled, not recomputed and rounded a second time.
+        src = np.zeros((2,173,237), np.uint8)
+        src[:, :, :] = 3
+        gt = data.resize(src, mask=True, side=112, scale=2)
+        logits = torch.nn.functional.one_hot(torch.as_tensor(gt).long(),4).movedim(-1,1).float()
+        np.testing.assert_array_equal(metrics.native_masks(logits, (173,237), 2), src)
+
     def test_recurrent_packing_is_case_independent(self):
         net = nn.Module()
         net.backbone = Backbone()

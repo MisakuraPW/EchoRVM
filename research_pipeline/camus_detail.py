@@ -1,0 +1,38 @@
+"""A small image residual at requested output frames, not a second video encoder."""
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+def block(cin, cout, stride=1):
+    return nn.Sequential(nn.Conv2d(cin, cout, 3, stride, 1, bias=False),
+                         nn.GroupNorm(4, cout), nn.SiLU(),
+                         nn.Conv2d(cout, cout, 3, padding=1, bias=False),
+                         nn.GroupNorm(4, cout), nn.SiLU())
+
+
+class ContourDetail(nn.Module):
+    """Lift the CR prediction to the original frame's 2x canvas and learn its residual."""
+    def __init__(self):
+        super().__init__()
+        self.fine = block(6, 12)
+        self.mid = block(12, 20, 2)
+        self.context = block(20, 32, 2)
+        self.merge = block(52, 20)
+        self.exit = nn.Sequential(block(32, 12), nn.Conv2d(12, 4, 1))
+        nn.init.zeros_(self.exit[-1].weight)
+        nn.init.zeros_(self.exit[-1].bias)
+
+    def forward(self, image, coarse):
+        if image.shape != (len(coarse), 2*coarse.shape[-2], 2*coarse.shape[-1]):
+            raise ValueError('Expected a 2x frame per segmentation request')
+        def up(x):
+            return F.interpolate(x, scale_factor=2, mode='bilinear', align_corners=False)
+        base = up(coarse.float())
+        image = image.float()[:,None]
+        local = image - F.avg_pool2d(image, 9, 1, 4, count_include_pad=False)
+        fine = self.fine(torch.cat((image, local, base.softmax(1)), 1))
+        mid = self.mid(fine)
+        merged = self.merge(torch.cat((mid, up(self.context(mid))), 1))
+        residual = self.exit(torch.cat((fine, up(merged)), 1))
+        return base + residual.float()

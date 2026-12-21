@@ -10,6 +10,7 @@ from torch.nn import functional as F
 from models.video_mae import flat_sinusoid
 from .ar_jm import load
 from .camus_biplane import biplane, pair_order
+from .camus_detail import ContourDetail
 from .camus_transfer_data import VIEWS, resize
 
 
@@ -36,6 +37,7 @@ class Cines:
         self.paths = paths
         self.lengths, self.qualities, self.first, self.stamps = [], [], [], []
         videos, masks, labels, selection = [], [], [], []
+        frames2x, targets2x = [], []
         for i, path in enumerate(paths):
             with np.load(path, allow_pickle=False) as d:
                 view = VIEWS[i % 2]
@@ -43,6 +45,9 @@ class Cines:
                     raise ValueError('Missing or misordered CAMUS view')
                 videos.append(d['video'])
                 masks.append(d['masks'])
+                if 'end_images' in d.files:
+                    frames2x.append(d['end_images'])
+                    targets2x.append(d['end_targets'])
                 if videos[-1].shape[-1] != 112:
                     selection.append(resize(d['native'], mask=True))
                 labels.append(float(d['ef']))
@@ -57,6 +62,12 @@ class Cines:
         self.labels = torch.tensor(labels, device=device)
         self.masks = torch.as_tensor(np.stack(masks), device=device)
         self.side = self.masks.shape[-1]
+        self.detail = bool(frames2x)
+        if self.detail:
+            if len(frames2x) != len(paths):
+                raise ValueError('Incomplete detail cache')
+            self.frames2x = torch.as_tensor(np.stack(frames2x), device=device)
+            self.targets2x = torch.as_tensor(np.stack(targets2x), device=device)
         self.selection_masks = np.stack(selection) if selection else None
         length = math.ceil(max(self.lengths)/16)*16
         self.video = torch.empty(len(paths), length, self.side, self.side, dtype=torch.float16, device=device)
@@ -75,26 +86,35 @@ class Cines:
         if self.sampling == 'phase32':
             x = phase_resample(x, lengths)
             lengths = [32]*len(ids)
+        extra = (self.frames2x[idx].float(), self.targets2x[idx]) if self.detail else ()
         if train:
-            x, y = translate(x, y)
-        return ids, x, lengths, self.labels[idx], y.flatten(0, 1).long()
+            x, y, *extra = translate(x, y, *extra)
+        return (ids, x, lengths, self.labels[idx], y.flatten(0, 1).long(),
+                *(t.flatten(0,1) for t in extra))
 
 
-def translate(x, y):
-    """One integer translation per cine. Reject moves truncating any annotated foreground."""
-    n, _, h, w = x.shape
-    offset = torch.randint(-4, 4, (n, 2), device=x.device)
-    grid = torch.arange(h*w, device=x.device)
+def _move(t, offset):
+    n, _, h, w = t.shape
+    grid = torch.arange(h*w, device=t.device)
     yy = grid[None] // w - offset[:, 0:1]
     xx = grid[None] % w - offset[:, 1:2]
     valid = (yy >= 0) & (yy < h) & (xx >= 0) & (xx < w)
     indices = (yy*w + xx).clamp(0, h*w-1)
-    def move(t):
-        flat = t.flatten(2).gather(2, indices[:, None].expand(-1, t.shape[1], -1))
-        return (flat * valid[:, None]).view_as(t)
-    a = move(y)
+    flat = t.flatten(2).gather(2, indices[:,None].expand(n, t.shape[1], -1))
+    return (flat * valid[:,None]).view_as(t)
+
+
+def translate(x, y, images=None, targets=None):
+    """One integer translation per cine. Reject moves truncating any annotated foreground."""
+    offset = torch.randint(-4, 4, (len(x), 2), device=x.device)
+    a = _move(y, offset)
     ok = ((a > 0).sum((1,2,3)) == (y > 0).sum((1,2,3)))[:, None, None, None]
-    return torch.where(ok, move(x), x), torch.where(ok, a, y)
+    extra = ()
+    if images is not None:
+        b = _move(targets, 2*offset)
+        ok &= ((b > 0).sum((1,2,3)) == (targets > 0).sum((1,2,3)))[:,None,None,None]
+        extra = torch.where(ok, _move(images, 2*offset), images), torch.where(ok, b, targets)
+    return torch.where(ok, _move(x, offset), x), torch.where(ok, a, y), *extra
 
 
 def expand_seg(seg):
@@ -138,7 +158,7 @@ def adapt_grid(net, side):
     enc.patch_embed.num_patches = t*new*new
 
 
-def model(source, device, side=112, geometry=None):
+def model(source, device, side=112, geometry=None, detail=False):
     net = load(source)
     adapt_grid(net, side)
     expand_seg(net.seg)
@@ -147,6 +167,8 @@ def model(source, device, side=112, geometry=None):
     net.ef.history_type.requires_grad_(False)
     if geometry is not None:
         net.register_buffer('geometry', torch.tensor(geometry, dtype=torch.float32))
+    if detail:
+        net.detail = ContourDetail()
     return net.to(device)
 
 
@@ -190,10 +212,18 @@ def forward(net, x, lengths):
     return pred, torch.cat((logits[:, :1], lv[:, None], logits[:, 2:]), 1)
 
 
+def seg_loss(z, y):
+    target = (y[:, None] == torch.arange(1, 4, device=y.device)[None, :, None, None]).float()
+    prob = z.softmax(1)[:, 1:]
+    dice = (2*(target*prob).sum((2,3)) + 1)/((target+prob).sum((2,3))+1)
+    return 1-dice.mean() + .3*F.cross_entropy(z, y.long())
+
+
 def losses(net, batch):
-    ids, x, lengths, labels, y = batch
+    ids, x, lengths, labels, y, *extra = batch
     with torch.autocast('cuda', dtype=torch.bfloat16, enabled=x.is_cuda):
-        pred, z = forward(net, x, lengths)
+        pred, coarse = forward(net, x, lengths)
+        z = net.detail(extra[0], coarse) if extra else coarse
     ef = F.smooth_l1_loss(pred, labels, beta=2.)
     if hasattr(net, 'geometry'):
         # Undo packing before coupling the two distinct acquisitions of each case.
@@ -202,10 +232,9 @@ def losses(net, batch):
         paired = z.view(len(order), 2, 4, *z.shape[-2:])[order].flatten(0,1)
         fused = .5*(mean + biplane(paired, net.geometry))
         ef = .5*ef + .5*F.smooth_l1_loss(fused, labels[order][::2], beta=2.)
-    target = (y[:, None] == torch.arange(1, 4, device=x.device)[None, :, None, None]).float()
-    prob = z.softmax(1)[:, 1:]
-    dice = (2*(target*prob).sum((2,3)) + 1)/((target+prob).sum((2,3))+1)
-    seg = 1-dice.mean() + .3*F.cross_entropy(z, y)
+    seg = seg_loss(coarse, y)
+    if extra:
+        seg = .25*seg + .75*seg_loss(z, extra[1])
     return torch.stack((seg + ef/20, seg, ef))
 
 
@@ -238,7 +267,7 @@ def probe(net, data, effective):
             free, _ = torch.cuda.mem_get_info()
             headroom = free + torch.cuda.memory_reserved() - peak
             norms = {}
-            for name in ('backbone', 'ef', 'seg', 'refiner'):
+            for name in ['backbone', 'ef', 'seg', 'refiner'] + (['detail'] if data.detail else []):
                 grads = [p.grad.norm() for p in getattr(net,name).parameters() if p.grad is not None]
                 norm = float(torch.stack(grads).norm())
                 if not 0 < norm < math.inf:

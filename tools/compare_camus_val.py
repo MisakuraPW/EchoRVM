@@ -61,11 +61,12 @@ def replay(args, tag, reference_fit=None):
             or digest(patients(args.data_root)) != protocol['split']):
         raise ValueError('Incompatible CAMUS run')
     side = protocol.get('side',112)
-    paths = prepare(args.data_root, args.output/'cache/v1', 'validation', side=side)
+    detail = protocol.get('detail',False)
+    paths = prepare(args.data_root, args.output/'cache/v1', 'validation', side=side, detail=detail)
     data = Cines(paths, 'cuda', protocol.get('sampling','native'))
     if len(paths) != 100:
         raise ValueError('Not all validation views are present')
-    net = model(args.source, 'cuda', side=side, geometry=protocol.get('geometry_fit'))
+    net = model(args.source, 'cuda', side=side, geometry=protocol.get('geometry_fit'), detail=detail)
     lock = restore(net, args.output/'ckpt'/tag, out, protocol)
     rows = {}
     metrics = evaluate(net, data, read(out/'runtime.json')['micro'], native=True,

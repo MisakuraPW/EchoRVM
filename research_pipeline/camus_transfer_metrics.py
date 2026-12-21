@@ -60,8 +60,8 @@ def summarize(rows, native=False):
     return dict(frames=len(rows), macro=macro, **metrics)
 
 
-def native_masks(logits, shape):
-    y, x, h, w = fit_box(*shape, side=logits.shape[-1])
+def native_masks(logits, shape, scale=1):
+    y, x, h, w = (scale*n for n in fit_box(*shape, side=logits.shape[-1]//scale))
     crop = logits[:, :, y:y+h, x:x+w]
     return F.interpolate(crop, size=shape, mode='bilinear', align_corners=False).argmax(1).numpy()
 
@@ -74,12 +74,17 @@ def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_
         raise ValueError('Only native VAL replay supports case-level comparisons')
     n = len(data.paths)
     estimates = torch.empty(n, device=data.labels.device)
-    side = data.side
+    scale = 2 if data.detail else 1
+    side = data.side*scale
+    if data.detail != hasattr(net, 'detail'):
+        raise ValueError('Mismatch between the model and the frame cache')
     outputs = torch.empty(n, 2, 4, side, side, device=data.labels.device)
     for i in range(0, n, micro):
-        ids, x, lengths, _, _ = data.batch(data.by_length[i:i+micro])
+        ids, x, lengths, _, _, *extra = data.batch(data.by_length[i:i+micro])
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=x.is_cuda):
             ef, logits = forward(net, x, lengths)
+            if data.detail:
+                logits = net.detail(extra[0], logits)
         estimates[ids] = ef
         outputs[ids] = logits.view(-1, 2, 4, side, side)
     if not torch.isfinite(outputs).all():
@@ -109,7 +114,7 @@ def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_
         # Keep the same checkpoint selection grid across input resolutions.
         small = F.interpolate(outputs.flatten(0,1), size=(112,112), mode='bilinear', align_corners=False)
         hard = small.argmax(1).cpu().numpy()
-        target = data.selection_masks
+        target = data.masks.cpu().numpy() if data.detail else data.selection_masks
     seg = summarize([measures(a,b) for a,b in zip(hard.reshape(-1,112,112), target.reshape(-1,112,112))])
     result = dict(patients=n//2, ef_pp=ef, primary=primary, segmentation112=seg,
                   score=ef[primary]['mae']+.5*(100-seg['macro']['dice_pct']))
@@ -119,7 +124,7 @@ def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_
         for i, path in enumerate(data.paths):
             with np.load(path, allow_pickle=False) as item:
                 gt, spacing = item['native'], item['spacing']
-            mask = native_masks(outputs[i], gt.shape[-2:])
+            mask = native_masks(outputs[i], gt.shape[-2:], scale)
             for j in (0, 1):
                 phase = 'ED' if data.first[i] == (j == 0) else 'ES'
                 row = measures(mask[j], gt[j], spacing)
