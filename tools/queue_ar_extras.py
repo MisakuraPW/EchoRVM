@@ -12,6 +12,7 @@ from research_pipeline.config import safe_name
 from tools.overnight_jr import FS, HERE, Queue
 
 STUDIES = dict(t1=('EShift','EPair'), tseg=('SContrast','SWide'), t3=('Espan','Esize'))
+ARMS = dict(STUDIES, t4=('EInside','EContour'))
 
 
 def verify(root, study):
@@ -20,7 +21,7 @@ def verify(root, study):
     seal = json.loads((root/'DONE.json').read_text())
     required = {'TEST_LOCK.json','val.json','test.json','decision.json','training.png'}
     lock = json.loads((root/'TEST_LOCK.json').read_text())
-    if not required.issubset(seal) or set(lock.get('heads',lock.get('arms',{}))) != set(STUDIES[study]):
+    if not required.issubset(seal) or set(lock.get('heads',lock.get('arms',{}))) != set(ARMS[study]):
         raise ValueError('Incomplete official endpoints')
     path = root.parent/(root.name+'_pure.tgz')
     expected = dict(seal, **{'DONE.json': file_hash(root/'DONE.json')})
@@ -60,10 +61,12 @@ if __name__=='__main__':
     parser.add_argument('--suffix', required=True, type=safe_name)
     parser.add_argument('--gpu', required=True)
     parser.add_argument('--check', action='store_true')
-    parser.add_argument('--from-study', choices=STUDIES, default='t1')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--from-study', choices=STUDIES, default='t1')
+    modes.add_argument('--t4-only', action='store_true')
     opt = parser.parse_args()
     studies = list(STUDIES)
-    q = Extras(opt.suffix, opt.gpu, studies[studies.index(opt.from_study):])
+    q = Extras(opt.suffix, opt.gpu, ['t4'] if opt.t4_only else studies[studies.index(opt.from_study):])
     if opt.check:
         print(q.preflight(), q.plan['jobs'])
     else:

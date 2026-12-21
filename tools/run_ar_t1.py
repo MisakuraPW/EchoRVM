@@ -216,7 +216,8 @@ def assemble(records, keep_rows, arms=t1.ARMS, compare_heads=False):
 
 
 @torch.no_grad()
-def evaluate(net, heads, data, anchor, dest, split, locks, smoke, *, compare_heads=False):
+def evaluate(net, heads, data, anchor, dest, split, locks, smoke, *, compare_heads=False,
+             encode_heads=None, decide=t1.decide):
     if split not in ('val', 'test') or (split == 'test' and (smoke or
             not (dest/'decision.json').is_file() or read(dest/'TEST_LOCK.json')['heads'] != locks)):
         raise ValueError('Formal locks required')
@@ -224,7 +225,7 @@ def evaluate(net, heads, data, anchor, dest, split, locks, smoke, *, compare_hea
     start = time.perf_counter()
     for i in range(0, len(data), 8):
         batch = [data[j] for j in range(i, min(i+8, len(data)))]
-        out, masks = t1.shared_batch(net, heads, batch)
+        out, masks = t1.shared_batch(net, heads, batch, encode_heads=encode_heads)
         rows0.extend(js.rows_for(batch, out['JR'], masks))
         for j, sample in enumerate(batch):
             if sample['ef'] is not None:
@@ -248,7 +249,7 @@ def evaluate(net, heads, data, anchor, dest, split, locks, smoke, *, compare_hea
                 if abs(groups['128']['all']['M'][k] - locks[k]['M']) > 1e-4:
                     raise ValueError('Locked M128 does not replay')
             csv_rows(dest/'val_ef.csv', table)
-            lock_selection(dest/'decision.json', t1.decide(full, groups['128'], tuple(heads)))
+            lock_selection(dest/'decision.json', decide(full, groups['128'], tuple(heads)))
     write_json(dest/(split+'.json'), report)
 
 
@@ -268,12 +269,12 @@ def stability(net, heads, va, dest):
     write_json(dest/'val_shift7.json', report)
 
 
-def plot(dest, locks):
+def plot(dest, locks, *, arms=t1.ARMS):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     fig, axes = plt.subplots(1, 3, figsize=(12, 3.6), layout='constrained')
-    for arm, color in zip(t1.ARMS, ['#006b70', '#bb5020']):
+    for arm, color in zip(arms, ['#006b70', '#bb5020']):
         data = rows(dest/(arm+'.csv'))
         if int(min(data, key=lambda r: float(r['M']))['epoch']) != locks[arm]['epoch']:
             raise ValueError('Wrong selection')
@@ -312,7 +313,8 @@ def archive(dest, files=FORMAL):
     print(file_hash(target), target, flush=True)
 
 
-def formal_test(cfg, exp, net, heads, anchor, dest, locks, ckpt, *, arms=t1.ARMS, compare_heads=False):
+def formal_test(cfg, exp, net, heads, anchor, dest, locks, ckpt, *, arms=t1.ARMS, compare_heads=False,
+                encode_heads=None):
     sealed = read(dest/'TEST_LOCK.json')
     if (set(locks) != set(arms) or read(dest/'protocol.json')['smoke']
             or sealed != dict(JR=read(dest/'protocol.json')['JR']['JR'], heads=locks)
@@ -320,7 +322,8 @@ def formal_test(cfg, exp, net, heads, anchor, dest, locks, ckpt, *, arms=t1.ARMS
             or any(file_hash(ckpt/(k+'.pt')) != locks[k]['sha256'] for k in arms)):
         raise ValueError('Holdout blocked')
     if not (dest/'test.json').exists():
-        evaluate(net, heads, jm.heldout(cfg, exp), anchor, dest, 'test', locks, False, compare_heads=compare_heads)
+        evaluate(net, heads, jm.heldout(cfg, exp), anchor, dest, 'test', locks, False,
+                 compare_heads=compare_heads, encode_heads=encode_heads)
 
 
 def run(tag, cfg, p, path, bundle, dest, ckpt):

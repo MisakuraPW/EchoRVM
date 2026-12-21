@@ -65,7 +65,7 @@ def decide(full, groups, arms=ARMS):
 
 
 @torch.no_grad()
-def shared_batch(net, heads, samples):
+def shared_batch(net, heads, samples, *, encode_heads=None):
     """One JR encoder and one JF mask for all heads, matching ar_jm.packed row order."""
     live = ar_jm.Live(net)
     if live.reader.balanced:
@@ -84,10 +84,14 @@ def shared_batch(net, heads, samples):
         if live.state is not None:
             live.state = live.state[:len(active)]
         x = torch.stack([samples[i]['video'][start:start + 16] for i in active]).to(device)
-        hard, desc = live.encode(x)
+        if encode_heads is None:
+            hard, desc = live.encode(x)
+            inputs = dict.fromkeys(readers, desc)
+        else:
+            hard, inputs = encode_heads(live, x, heads)
         real = [i for i in active if samples[i]['nframes'] >= start + 16]
         if real:
-            native = desc[[active.index(i) for i in real]]
+            current = [active.index(i) for i in real]
             for name, reader in readers.items():
                 if previous is not None and previous != real:
                     # A padded tail and a complete L16 can have the same padded length.
@@ -95,7 +99,7 @@ def shared_batch(net, heads, samples):
                     reader.d = type(reader.d)((v[ix] for v in reader.d), maxlen=3)
                     if reader.h is not None:
                         reader.h = ar_jc.Summary(reader.h.mean[ix], reader.h.mass[ix])
-                y = reader.push(native)
+                y = reader.push(inputs[name][current])
                 if y is not None:
                     for i, v in zip(real, y, strict=True):
                         reads[name][i].append(v)
