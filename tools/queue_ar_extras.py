@@ -1,0 +1,70 @@
+"""Run T1, TSeg and T3 in order in an isolated snapshot, never in the core night workspace."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tarfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from research_pipeline.artifacts import file_hash, verify_done
+from research_pipeline.config import safe_name
+from tools.overnight_jr import FS, HERE, Queue
+
+STUDIES = dict(t1=('EShift','EPair'), tseg=('SContrast','SWide'), t3=('Espan','Esize'))
+
+
+def verify(root, study):
+    if not verify_done(root):
+        raise ValueError('Missing completion seal')
+    seal = json.loads((root/'DONE.json').read_text())
+    required = {'TEST_LOCK.json','val.json','test.json','decision.json','training.png'}
+    lock = json.loads((root/'TEST_LOCK.json').read_text())
+    if not required.issubset(seal) or set(lock.get('heads',lock.get('arms',{}))) != set(STUDIES[study]):
+        raise ValueError('Incomplete official endpoints')
+    path = root.parent/(root.name+'_pure.tgz')
+    expected = dict(seal, **{'DONE.json': file_hash(root/'DONE.json')})
+    with tarfile.open(path,'r:gz') as tar:
+        if sorted(tar.getnames()) != sorted(expected):
+            raise ValueError('Unexpected archive content')
+        for m in tar:
+            if not m.isfile() or hashlib.sha256(tar.extractfile(m).read()).hexdigest() != expected[m.name]:
+                raise ValueError('Tampered archive')
+    return dict(archive=str(path), sha256=file_hash(path), end_seal=expected['DONE.json'])
+
+
+class Extras(Queue):
+    def __init__(self, suffix, gpu, studies):
+        jobs = []
+        for study in studies:
+            runner = 'run_ar_'+study+'.py'
+            jobs.append(dict(tag=safe_name('ar_'+study+'_'+suffix), cwd=str(HERE),
+                             runner=runner, report=runner, study=study))
+        super().__init__(dict(jobs=jobs, parents=[], files={}, gpu=gpu))
+
+    def job(self, task):
+        self.name = task['tag']
+        study = task['study']
+        root = FS/('outputs_ar_'+study)/'result'/self.name
+        for mode in ('smoke','run'):
+            folder = root.with_name(self.name+'_smoke') if mode == 'smoke' else root
+            if not verify_done(folder) or (mode == 'run' and not (root.parent/(self.name+'_pure.tgz')).exists()):
+                self.launch(task, ['tools/'+task['runner'], mode, '--tag', self.name], mode)
+            if not verify_done(folder) or json.loads((folder/'protocol.json').read_text())['smoke'] != (mode=='smoke'):
+                raise ValueError('Inconsistent mode or missing completion seal')
+        self.note('sealed', **verify(root, study))
+
+
+if __name__=='__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--suffix', required=True, type=safe_name)
+    parser.add_argument('--gpu', required=True)
+    parser.add_argument('--check', action='store_true')
+    parser.add_argument('--from-study', choices=STUDIES, default='t1')
+    opt = parser.parse_args()
+    studies = list(STUDIES)
+    q = Extras(opt.suffix, opt.gpu, studies[studies.index(opt.from_study):])
+    if opt.check:
+        print(q.preflight(), q.plan['jobs'])
+    else:
+        q.run()
