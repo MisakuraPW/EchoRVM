@@ -13,8 +13,8 @@ from research_pipeline.artifacts import (digest, export_results, file_hash, mark
                                          run_lock, verify_done, write_json)
 from research_pipeline.camus_transfer import Cines, from_protocol
 from research_pipeline.camus_transfer_data import DATA, patients, prepare
-from research_pipeline.camus_transfer_metrics import evaluate
-from tools.report_camus_transfer import checked, select
+from research_pipeline.camus_transfer_metrics import LockedTestPairs, evaluate
+from tools.report_camus_transfer import checked, row, select
 from tools.run_camus_transfer import OUT, SOURCE, T6_HASH, read, restore
 
 
@@ -78,7 +78,7 @@ def resolve(output, selection, pairs):
     return runs, arms
 
 
-def replay_test(args, folder):
+def replay_test(args, folder, comparison=None):
     protocol = checked(folder,'protocol.json')
     if (protocol['smoke'] or protocol['source_sha256'] != T6_HASH or
             digest(patients(args.data_root)) != protocol['split']):
@@ -89,8 +89,8 @@ def replay_test(args, folder):
     paths = prepare(args.data_root, args.output/'cache/v1', 'testing', side=side, detail=detail,
                     lock=folder/'VAL_LOCK.json')
     data = Cines(paths,'cuda',protocol.get('sampling','native'))
-    metrics = evaluate(net,data,checked(folder,'runtime.json')['micro'],native=True,quality=True)
-    return metrics['quality']
+    return evaluate(net,data,checked(folder,'runtime.json')['micro'],native=True,quality=True,
+                    test_pairs=comparison)
 
 
 def run(args, dest):
@@ -102,6 +102,10 @@ def run(args, dest):
                           'Pooled view patient counts may overlap. Good+Medium includes both strata.',
                     code={p.name:file_hash(p) for p in [Path(__file__),
                           Path(__file__).resolve().parents[1]/'research_pipeline/camus_transfer_metrics.py']})
+    comparison = LockedTestPairs() if selection.get('balanced') else None
+    if comparison is not None:
+        manifest.update(test_pairs='After VAL selection; 5000 paired patient draws, seed 20261221, '
+                                   'percentile 95% intervals. Differences are candidate minus baseline.')
     if (dest/'protocol.json').exists() and read(dest/'protocol.json') != manifest:
         raise ValueError('Changed selection or protocol: use a separate tag')
     if verify_done(dest):
@@ -110,14 +114,29 @@ def run(args, dest):
         raise ValueError('Unexpected EchoNet checkpoint')
     write_json(dest/'protocol.json',manifest)
     records, names = [], ['protocol.json']
+    paired_results = {}
+    baseline = selection['baseline']
     for i,(name, folder) in enumerate(runs.items(),1):
         print(f'Quality {i}/{len(runs)}: {folder.name}',flush=True)
         path = dest/(folder.name+'.json')
-        if path.exists():
+        scores = checked(folder,'testing.json')
+        if path.exists() and comparison is None:
             rows = read(path)
         else:
-            rows = replay_test(args,folder)
-        validate(rows, checked(folder,'testing.json'))
+            metrics = replay_test(args,folder,comparison)
+            rows = metrics['quality']
+        validate(rows, scores)
+        if comparison is not None:
+            current = row(name, 'TEST', scores)
+            if i == 1:
+                if name != baseline or metrics['test_pairs']:
+                    raise ValueError('Expected VAL baseline first')
+                reference = current
+            else:
+                for k, values in metrics['test_pairs'].items():
+                    close(values['baseline'],reference[k],k)
+                    close(values['candidate'],current[k],k)
+                paired_results[name] = metrics['test_pairs']
         write_json(path,rows)
         names.append(path.name)
         for split, panel in [('VAL',arms[folder.name]['quality']),('TEST',rows)]:
@@ -129,6 +148,10 @@ def run(args, dest):
         writer = csv.DictWriter(f,fieldnames=fields)
         writer.writeheader()
         writer.writerows(records)
+    if comparison is not None:
+        write_json(dest/'test_paired.json', dict(baseline=baseline, selected=selection['selected'],
+                                                  comparisons=paired_results))
+        names.append('test_paired.json')
     mark_done(dest,names+['quality.csv'])
     verify_done(dest)
 

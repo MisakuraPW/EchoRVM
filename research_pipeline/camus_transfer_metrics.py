@@ -108,11 +108,48 @@ def quality_summary(qualities, first, rows, labels, per_view, estimate):
     return result
 
 
+class LockedTestPairs:
+    """Keep the reference in memory during a locked TEST replay. Return aggregates only."""
+    def __init__(self):
+        self._reference = None
+
+    def compare(self, paths, rows, errors, view_errors):
+        keys = tuple(p.stem for p in paths)
+        if (len(keys) != 100 or len(set(keys)) != 100 or len(rows) != 200 or
+                any(p.parent.name != 'testing' for p in paths) or
+                any(a[:-4] != b[:-4] or not a.endswith('_2CH') or not b.endswith('_4CH')
+                    for a,b in zip(keys[::2], keys[1::2]))):
+            raise ValueError('Expected complete paired TEST views')
+        # All four images and three structures follow the patient in each draw.
+        dice = np.asarray([[v[2] for v in row] for row in rows]).reshape(50,4,3).mean(1)*100
+        panel = dict(EF_MAE=errors, A4C_MAE=view_errors[:,1], A2C_MAE=view_errors[:,0],
+                     mDice=dice.mean(1), **dict(zip(CLASSES, dice.T)))
+        if any(v.shape != (50,) or not np.isfinite(v).all() for v in panel.values()):
+            raise ValueError('Invalid TEST measurements')
+        if self._reference is None:
+            self._reference = keys, panel
+            return {}
+        if self._reference[0] != keys:
+            raise ValueError('Mismatched TEST patient order')
+        ref = self._reference[1]
+        draws = np.random.default_rng(20261221).integers(50, size=(5000,50))
+        result = {}
+        for k, v in panel.items():
+            diff = v.astype(float) - ref[k]
+            result[k] = dict(n=50, baseline=float(np.mean(ref[k],dtype=float)), candidate=float(np.mean(v,dtype=float)),
+                             delta=float(diff.mean()), ci95=np.quantile(diff[draws].mean(1), [.025,.975]).tolist())
+        return result
+
+
 @torch.inference_mode()
-def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_fit=None, quality=False):
+def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_fit=None, quality=False,
+             test_pairs=None):
     net.eval()
     if quality and not native:
         raise ValueError('Quality analysis requires original image coordinates')
+    if test_pairs is not None and (not quality or not isinstance(test_pairs, LockedTestPairs)
+                                   or any(p.parent.name != 'testing' for p in data.paths)):
+        raise ValueError('TEST pairs require a formal native quality replay')
     if validation_rows is not None and (not native or any(
             p.parent.name != 'validation' for p in data.paths)):
         raise ValueError('Only native VAL replay supports case-level comparisons')
@@ -192,6 +229,9 @@ def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_
         if quality:
             result['quality'] = quality_summary(data.qualities, data.first, groups['all'], labels,
                                                 per_view, estimate)
+        if test_pairs is not None:
+            result['test_pairs'] = test_pairs.compare(data.paths, groups['all'], abs(estimate-labels),
+                                                       abs(per_view-labels[:, None]))
         if validation_rows is not None:
             structures = np.array([[v[2] for v in row] for row in groups['all']])
             dice = structures.mean(1)

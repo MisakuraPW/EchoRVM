@@ -520,6 +520,30 @@ class TransferTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(summary.structures('small','VAL',{'native':stats}))
 
+    def test_locked_test_bootstrap_pairs_whole_patients_and_exports_no_rows(self):
+        paths = [Path(f'testing/case{i}_{view}.npz') for i in range(50) for view in data.VIEWS]
+        frames = [[(1, 1, .7 + j*.01) for j in range(3)] for i in range(200)]
+        errors = np.linspace(0, 5, 50)
+        views = np.stack((errors+1, errors+2),1)
+        pairs = metrics.LockedTestPairs()
+        self.assertEqual(pairs.compare(paths, frames, errors, views), {})
+        # Improvements in the first half of patients are correlated across their four images.
+        new = [[(1, 1, row[2]+(.01 if i<100 else 0)) for row in frame] for i,frame in enumerate(frames)]
+        out = pairs.compare(paths, new, errors+.2, views-.1)
+        self.assertEqual(set(out), {'mDice','MYO','LV','LA','EF_MAE','A2C_MAE','A4C_MAE'})
+        self.assertAlmostEqual(out['mDice']['delta'],.5)
+        self.assertAlmostEqual(out['A4C_MAE']['delta'],-.1)
+        expected = compare.paired(np.zeros(50),np.arange(50)<25,np.ones(50,bool))
+        np.testing.assert_allclose(out['MYO']['ci95'],expected['ci95'])
+        np.testing.assert_allclose(out['EF_MAE']['ci95'],[.2,.2])
+        self.assertNotIn('case',str(out))
+        with self.assertRaisesRegex(ValueError,'order'):
+            pairs.compare(paths[2:]+paths[:2],new,errors,views)
+        with self.assertRaisesRegex(ValueError,'complete'):
+            pairs.compare(paths[:-2],new,errors,views)
+        with self.assertRaisesRegex(ValueError,'complete'):
+            pairs.compare([Path('validation')/p.name for p in paths],new,errors,views)
+
     def test_quality_patient_and_acquisition_denominators(self):
         q = ['Good','Poor','Medium','Good','Good','Good']
         first = [True, False, True, False, False, True]
