@@ -6,7 +6,7 @@ from scipy.ndimage import binary_erosion
 from scipy.spatial import cKDTree
 
 from .camus_biplane import biplane, single_view
-from .camus_transfer import forward, paired_shape, refine
+from .camus_transfer import paired_shape, predict
 from .camus_transfer_data import CLASSES, VIEWS, fit_box
 
 
@@ -163,9 +163,7 @@ def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_
     for i in range(0, n, micro):
         ids, x, lengths, _, _, *extra = data.batch(data.by_length[i:i+micro])
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=x.is_cuda):
-            ef, logits = forward(net, x, lengths)
-            if data.detail:
-                logits = refine(net, extra[0], logits, ids, x, lengths)
+            ef, _, logits = predict(net, x, lengths, ids, extra[0] if data.detail else None)
         estimates[ids] = ef
         outputs[ids] = logits.view(-1, 2, 4, side, side)
     if not torch.isfinite(outputs).all():

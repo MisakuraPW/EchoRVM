@@ -182,7 +182,9 @@ def adapt_grid(net, side):
 
 
 def model(source, device, side=112, geometry=None, detail=False, align_tail=False, mono_fit=None,
-          view_detail=False, deep_detail=False, transverse=False, motion_detail=False):
+          view_detail=False, deep_detail=False, transverse=False, motion_detail=False, token_detail=False):
+    if token_detail and not (detail and deep_detail):
+        raise ValueError('Token projection requires a deep detail head')
     if motion_detail and not (detail and align_tail):
         raise ValueError('Local motion requires aligned endpoint clips and a detail head')
     if (view_detail or deep_detail) and not detail:
@@ -204,7 +206,8 @@ def model(source, device, side=112, geometry=None, detail=False, align_tail=Fals
             raise ValueError('Single-view training is auxiliary to the biplane model')
         net.register_buffer('mono_fit', torch.tensor(mono_fit, dtype=torch.float32))
     if detail:
-        net.detail = ContourDetail(view_detail=view_detail, deep=deep_detail, motion=motion_detail)
+        net.detail = ContourDetail(view_detail=view_detail, deep=deep_detail, motion=motion_detail,
+                                   token_dim=net.seg.encoder_to_decoder.in_features if token_detail else None)
     return net.to(device)
 
 
@@ -213,24 +216,24 @@ def from_protocol(source, device, protocol):
                  detail=protocol.get('detail',False), align_tail=protocol.get('align_tail',False),
                  mono_fit=protocol.get('mono_fit'), view_detail=protocol.get('view_detail',False),
                  deep_detail=protocol.get('deep_detail',False), transverse=protocol.get('transverse',False),
-                 motion_detail=protocol.get('motion_detail',False))
+                 motion_detail=protocol.get('motion_detail',False), token_detail=protocol.get('token_detail',False))
 
 
 def paired_shape(net, logits):
     return biplane(logits, net.geometry, transverse=getattr(net,'transverse',False))
 
 
-def refine(net, image, coarse, ids, video=None, lengths=None):
+def refine(net, image, coarse, ids, video=None, lengths=None, tokens=None):
     motion = None
     if hasattr(net.detail, 'motion'):
         if video is None or lengths is None or len(video) != len(ids):
             raise ValueError('Missing cines for local motion')
         motion = local_motion(video, lengths)
-    if not getattr(net.detail, 'view_detail', False) and motion is None:
+    if not getattr(net.detail, 'view_detail', False) and motion is None and not hasattr(net.detail, 'lateral'):
         return net.detail(image, coarse)
     # Cines checks 2CH,4CH pairs on disk, but length sorting mixes them in a batch.
     views = torch.as_tensor(ids, device=coarse.device).remainder(2).repeat_interleave(2)
-    return net.detail(image, coarse, views, motion)
+    return net.detail(image, coarse, views, motion, tokens)
 
 
 def read_ef(head, sequence, lengths):
@@ -252,7 +255,7 @@ def aligned_clip(x, lengths, t):
     return x[view, positions], padding
 
 
-def forward(net, x, lengths):
+def forward(net, x, lengths, *, return_planes=False):
     """Longest first. Retired rows are never passed to the next recurrent step."""
     if sorted(lengths, reverse=True) != lengths or len(x) != len(lengths) or min(lengths) < 2:
         raise ValueError('Bad CAMUS batch')
@@ -292,7 +295,19 @@ def forward(net, x, lengths):
     margin = logits[:, 1] - logits[:, [0, 2, 3]].logsumexp(1)
     refined, _ = net.refiner(gray, margin)
     lv = logits[:, 1] + (refined - margin.clamp(-2, 2))
-    return pred, torch.cat((logits[:, :1], lv[:, None], logits[:, 2:]), 1)
+    coarse = torch.cat((logits[:, :1], lv[:, None], logits[:, 2:]), 1)
+    return (pred, coarse, planes) if return_planes else (pred, coarse)
+
+
+def predict(net, x, lengths, ids, images=None):
+    """One stream pass for both tasks, including singleton and paired replay."""
+    if images is not None and hasattr(net.detail, 'lateral'):
+        pred, coarse, tokens = forward(net, x, lengths, return_planes=True)
+    else:
+        pred, coarse = forward(net, x, lengths)
+        tokens = None
+    final = refine(net, images, coarse, ids, x, lengths, tokens) if images is not None else coarse
+    return pred, coarse, final
 
 
 def wall_boundaries(z, y):
@@ -325,8 +340,7 @@ def seg_loss(z, y, wall=False):
 def losses(net, batch):
     ids, x, lengths, labels, y, *extra = batch
     with torch.autocast('cuda', dtype=torch.bfloat16, enabled=x.is_cuda):
-        pred, coarse = forward(net, x, lengths)
-        z = refine(net, extra[0], coarse, ids, x, lengths) if extra else coarse
+        pred, coarse, z = predict(net, x, lengths, ids, extra[0] if extra else None)
     ef = F.smooth_l1_loss(pred, labels, beta=2.)
     if hasattr(net, 'geometry'):
         # Undo packing before coupling the two distinct acquisitions of each case.

@@ -3,7 +3,7 @@ import numpy as np
 import torch
 
 from .camus_biplane import single_view
-from .camus_transfer import forward, refine
+from .camus_transfer import predict
 from .camus_transfer_data import VIEWS
 from .camus_transfer_metrics import regression
 
@@ -42,9 +42,7 @@ def isolated(net, data, fit):
         for j in ids:
             _, x, lengths, _, _, *extra = data.batch([j])
             with torch.autocast('cuda',dtype=torch.bfloat16,enabled=x.is_cuda):
-                direct, logits = forward(net,x,lengths)
-                if data.detail:
-                    logits = refine(net,extra[0],logits,[j],x,lengths)
+                direct, _, logits = predict(net, x, lengths, [j], extra[0] if data.detail else None)
             shape = single_view(logits,fit,view_id)
             preds.append(torch.stack((direct,shape),1))
             grades.append(data.qualities[j])

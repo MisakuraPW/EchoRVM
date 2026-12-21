@@ -32,7 +32,7 @@ def local_motion(video, lengths):
 
 class ContourDetail(nn.Module):
     """Lift the CR prediction to the original frame's 2x canvas and learn its residual."""
-    def __init__(self, view_detail=False, deep=False, motion=False):
+    def __init__(self, view_detail=False, deep=False, motion=False, token_dim=None):
         super().__init__()
         self.fine = block(6, 12)
         self.mid = block(12, 20, 2)
@@ -53,8 +53,14 @@ class ContourDetail(nn.Module):
                                         nn.GroupNorm(4, 12), nn.SiLU(),
                                         nn.Conv2d(12, 20, 1, bias=False))
             nn.init.zeros_(self.motion[-1].weight)
+        if token_dim is not None:
+            if not deep:
+                raise ValueError('Endpoint tokens require the patch-aligned deep grid')
+            self.lateral = nn.Sequential(nn.LayerNorm(token_dim, elementwise_affine=False),
+                                         nn.Linear(token_dim, 64, bias=False))
+            nn.init.zeros_(self.lateral[-1].weight)
 
-    def forward(self, image, coarse, views=None, motion=None):
+    def forward(self, image, coarse, views=None, motion=None, tokens=None):
         if image.shape != (len(coarse), 2*coarse.shape[-2], 2*coarse.shape[-1]):
             raise ValueError('Expected a 2x frame per segmentation request')
         def up(x):
@@ -72,6 +78,11 @@ class ContourDetail(nn.Module):
         if hasattr(self, 'whole'):
             half = self.reduce_context(context)
             whole = self.whole(half)
+            if hasattr(self, 'lateral'):
+                n, c, h, w = whole.shape
+                if tokens is None or tokens.shape != (n, h*w, self.lateral[-1].in_features):
+                    raise ValueError('Endpoint tokens must match the image grid and batch')
+                whole = whole + self.lateral(tokens).transpose(1, 2).reshape(n, c, h, w)
             half = self.restore_half(torch.cat((half, up(whole)), 1))
             context = self.restore_context(torch.cat((context, up(half)), 1))
         merged = self.merge(torch.cat((mid, up(context)), 1))

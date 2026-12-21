@@ -199,7 +199,8 @@ def run(args, out, ckpt):
     mono_fit = [list(fit_train(training, view=i)) for i in (0, 1)] if args.single_view else None
     net = model(args.source, 'cuda', side=args.side, geometry=geometry, detail=args.detail,
                 align_tail=args.align_tail, mono_fit=mono_fit, view_detail=args.view_detail,
-                deep_detail=args.deep_detail, transverse=args.transverse, motion_detail=args.motion_detail)
+                deep_detail=args.deep_detail, transverse=args.transverse, motion_detail=args.motion_detail,
+                token_detail=args.token_detail)
     net.wall = args.wall
     net.contraction = args.contraction
     if args.view_contrast:
@@ -250,6 +251,10 @@ def run(args, out, ckpt):
         protocol.update(arm=protocol['arm']+'_motion', motion_detail=True,
                         motion_input='Residual at 112 grid: endpoint minus local mean and population std '
                                      'over min(length,16) real frames of the corresponding endpoint clip')
+    if args.token_detail:
+        protocol.update(arm=protocol['arm']+'_token', token_detail=True,
+                        lateral='Endpoint features used by coarse mask decoder, normalized and projected '
+                                'by a zero-initialized linear map onto the aligned 14x14 detail grid')
     if args.pace:
         protocol.update(arm=protocol['arm']+'_pace',
                         pace='TRAIN only: nearest frame at t+c*t*(last-t)/last, c uniform [-.4,.4]; '
@@ -329,6 +334,7 @@ def main():
     p.add_argument('--view-detail', action='store_true', help='Separate only the final detail projection by view')
     p.add_argument('--deep-detail', action='store_true', help='Expand the endpoint refiner to 28 and 14 pixels')
     p.add_argument('--motion-detail', action='store_true', help='Condition detail on motion within the observed clip')
+    p.add_argument('--token-detail', action='store_true', help='Feed each endpoint patch grid to the deep detail head')
     p.add_argument('--regularize', action='store_true', help='Cine-consistent pose and gain augmentation on TRAIN')
     p.add_argument('--pace', action='store_true', help='Vary the interior frame cadence on TRAIN only')
     p.add_argument('--align-tail', action='store_true', help='Use real left context in the incomplete final block')
@@ -350,6 +356,8 @@ def main():
         p.error('--view-detail and --deep-detail require --detail')
     if args.motion_detail and not (args.detail and args.align_tail):
         p.error('--motion-detail requires --detail and --align-tail')
+    if args.token_detail and not (args.detail and args.deep_detail):
+        p.error('--token-detail requires --detail and --deep-detail')
     if args.align_tail and args.sampling != 'native':
         p.error('--align-tail is only defined for native sampling')
     if args.pace and args.sampling != 'native':

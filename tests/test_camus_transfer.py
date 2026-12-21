@@ -250,6 +250,38 @@ class TransferTests(unittest.TestCase):
             cr.from_protocol('t6','cpu',dict(detail=True,align_tail=True,motion_detail=True))
             self.assertTrue(build.call_args.kwargs['motion_detail'])
 
+    def test_detail_uses_endpoint_tokens_once_and_routes_gradients_per_plane(self):
+        net = nn.Module()
+        net.detail = cr.ContourDetail(deep=True,view_detail=True,token_dim=8)
+        x = torch.rand(2,16,16,16)
+        frames = torch.rand(4,32,32)
+        low = torch.randn(4,4,16,16)
+        tokens = torch.randn(4,4,8,requires_grad=True)
+        with torch.no_grad():
+            net.detail.exit[-1].weight.normal_()
+        with patch.object(cr,'forward',return_value=(torch.ones(2),low,tokens)) as encode:
+            pred, coarse, first = cr.predict(net,x,[16,12],[1,0],frames)
+        encode.assert_called_once()
+        self.assertTrue(encode.call_args.kwargs['return_planes'])
+        torch.testing.assert_close(coarse,low)
+        torch.testing.assert_close(first,cr.refine(net,frames,low,[1,0],tokens=-tokens))
+        first.mean().backward()
+        self.assertGreater(float(net.detail.lateral[-1].weight.grad.norm()),0.)
+        tokens.grad = None
+        with torch.no_grad():
+            net.detail.lateral[-1].weight.normal_()
+        now = cr.refine(net,frames,low,[1,0],tokens=tokens)
+        now[1].square().mean().backward()
+        self.assertGreater(float(tokens.grad[1].norm()),0.)
+        self.assertFalse(tokens.grad[[0,2,3]].any())
+        with self.assertRaises(ValueError):
+            cr.refine(net,frames,low,[1,0],tokens=tokens[:,:3])
+        with self.assertRaises(ValueError):
+            cr.ContourDetail(token_dim=8)
+        with patch.object(cr,'model') as build:
+            cr.from_protocol('t6','cpu',dict(detail=True,deep_detail=True,token_detail=True))
+            self.assertTrue(build.call_args.kwargs['token_detail'])
+
     def test_detail_original_grid_letterbox(self):
         # Odd letterbox width must be scaled, not recomputed and rounded a second time.
         src = np.zeros((2,173,237), np.uint8)
@@ -480,11 +512,11 @@ class TransferTests(unittest.TestCase):
         self.assertFalse(logits.grad[2:4].any())
 
     def test_contraction_uses_final_resolution_and_does_not_change_ef(self):
-        net = SimpleNamespace(geometry=torch.tensor([1.,0.]),transverse=True)
+        net = SimpleNamespace(geometry=torch.tensor([1.,0.]),transverse=True,detail=nn.Identity())
         pred, coarse = torch.ones(2), torch.randn(4,4,16,16)
         z = torch.randn(4,4,32,32,requires_grad=True)
         target = torch.randint(4,(4,32,32))
-        batch = [0,1], torch.zeros(2,16,16,16), [16,16], torch.ones(2), torch.zeros(4,16,16), None, target
+        batch = [0,1], torch.zeros(2,16,16,16), [16,16], torch.ones(2), torch.zeros(4,16,16), torch.rand(4,32,32), target
         with patch.object(cr, 'forward', return_value=(pred,coarse)), patch.object(cr, 'refine', return_value=z):
             original = cr.losses(net,batch)
             net.contraction = True

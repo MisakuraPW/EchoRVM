@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.run_camus_transfer import OUT, SOURCE, T6_HASH, read, restore
 from research_pipeline.camus_transfer_data import CLASSES, DATA, patients, prepare
 from research_pipeline.camus_biplane import single_view
-from research_pipeline.camus_transfer import Cines, forward, from_protocol, refine
+from research_pipeline.camus_transfer import Cines, from_protocol, predict
 from research_pipeline.camus_transfer_metrics import evaluate
 from research_pipeline.artifacts import digest, file_hash, write_json
 
@@ -75,9 +75,7 @@ def isolated_four_chamber(net, data, rows):
     for j in range(1, len(data.paths), 2):
         _, x, lengths, _, _, *extra = data.batch([j])
         with torch.autocast('cuda',dtype=torch.bfloat16,enabled=x.is_cuda):
-            direct, logits = forward(net,x,lengths)
-            if data.detail:
-                logits = refine(net, extra[0], logits, [j], x, lengths)
+            direct, _, logits = predict(net, x, lengths, [j], extra[0] if data.detail else None)
         predictions.append(.5*(direct + single_view(logits,net.mono_fit,view)))
     pred = torch.cat(predictions).cpu().numpy()
     err = abs(pred-rows['single_predictions'][:,1])
