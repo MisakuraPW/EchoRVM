@@ -10,6 +10,7 @@ from torch import nn
 
 from models.ef_readout import TemporalEFReadout
 from research_pipeline import camus_biplane as bp
+from research_pipeline import camus_augment as aug
 from research_pipeline import camus_transfer as cr
 from research_pipeline import camus_transfer_data as data
 from research_pipeline import camus_transfer_metrics as metrics
@@ -143,6 +144,28 @@ class TransferTests(unittest.TestCase):
         gt = data.resize(src, mask=True, side=112, scale=2)
         logits = torch.nn.functional.one_hot(torch.as_tensor(gt).long(),4).movedim(-1,1).float()
         np.testing.assert_array_equal(metrics.native_masks(logits, (173,237), 2), src)
+
+    def test_regularization_cine_consistency_and_crop_guard(self):
+        y = torch.zeros(3, 2, 32, 32, dtype=torch.uint8)
+        y[:, :, 8:20, 10:22] = 1
+        y[0, :, 0, 0] = 3
+        x = y[:, :1].float().clamp(0,1).expand(-1, 16, -1, -1)
+        im, gt = x[:, :2], y
+        values = torch.full((7,3), .5)
+        values[1] = 1
+        values[3] = 1
+        with patch.object(torch,'rand',return_value=values):
+            xx, yy, hi, targets = aug.augment(x, y, im, gt)
+        torch.testing.assert_close(xx[0], x[0])
+        torch.testing.assert_close(yy[0], y[0])
+        torch.testing.assert_close(xx[:,:2],hi)
+        torch.testing.assert_close(yy,targets)
+        self.assertGreater(yy[1].sum(),y[1].sum())
+        perturbed, masks = aug.augment(x,y)
+        torch.testing.assert_close(perturbed[:,0],perturbed[:,-1])
+        torch.testing.assert_close(masks[:,0],masks[:,1])
+        with self.assertRaisesRegex(ValueError,'only available for training'):
+            cr.Cines([Path('validation/invalid')], 'cpu', regularize=True)
 
     def test_recurrent_packing_is_case_independent(self):
         net = nn.Module()

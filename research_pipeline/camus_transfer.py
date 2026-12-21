@@ -9,6 +9,7 @@ from torch.nn import functional as F
 
 from models.video_mae import flat_sinusoid
 from .ar_jm import load
+from .camus_augment import augment
 from .camus_biplane import biplane, pair_order
 from .camus_detail import ContourDetail
 from .camus_transfer_data import VIEWS, resize
@@ -30,10 +31,13 @@ def phase_resample(video, lengths, size=32):
 
 class Cines:
     """The development data fit on a single GPU in fp16, without the native masks."""
-    def __init__(self, paths, device, sampling='native'):
+    def __init__(self, paths, device, sampling='native', regularize=False):
         if sampling not in ('native', 'phase32'):
             raise ValueError('Unsupported temporal sampling')
         self.sampling = sampling
+        if regularize and any(p.parent.name != 'training' for p in paths):
+            raise ValueError('Regularization is only available for training views')
+        self.regularize = regularize
         self.paths = paths
         self.lengths, self.qualities, self.first, self.stamps = [], [], [], []
         videos, masks, labels, selection = [], [], [], []
@@ -89,6 +93,8 @@ class Cines:
         extra = (self.frames2x[idx].float(), self.targets2x[idx]) if self.detail else ()
         if train:
             x, y, *extra = translate(x, y, *extra)
+            if self.regularize:
+                x, y, *extra = augment(x, y, *extra)
         return (ids, x, lengths, self.labels[idx], y.flatten(0, 1).long(),
                 *(t.flatten(0,1) for t in extra))
 

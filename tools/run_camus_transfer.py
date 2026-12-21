@@ -189,13 +189,14 @@ def run(args, out, ckpt):
                                       detail=args.detail)
                               for name,limit in [('training', 16 if args.smoke else None),
                                                  ('validation', 4 if args.smoke else None)]]
-    training = Cines(train_paths, 'cuda', args.sampling)
+    training = Cines(train_paths, 'cuda', args.sampling, regularize=args.regularize)
     validation = Cines(val_paths, 'cuda', args.sampling)
     if training.side != args.side or validation.side != args.side:
         raise ValueError('Cache resolution mismatch')
     geometry = fit_train(training) if args.biplane else None
     net = model(args.source, 'cuda', side=args.side, geometry=geometry, detail=args.detail)
-    files = [Path(__file__), ROOT/'research_pipeline/camus_biplane.py', ROOT/'research_pipeline/camus_detail.py']
+    files = [Path(__file__), ROOT/'research_pipeline/camus_biplane.py', ROOT/'research_pipeline/camus_detail.py',
+             ROOT/'research_pipeline/camus_augment.py']
     files += sorted((ROOT/'research_pipeline').glob('camus_transfer*.py'))
     protocol = dict(arm='T6_CAMUS_shared', source_sha256=T6_HASH, seed=SEED, smoke=args.smoke,
                     code={p.name:file_hash(p) for p in files}, split=digest(patients(args.data_root)),
@@ -225,6 +226,10 @@ def run(args, out, ckpt):
                         detail_parameters=sum(p.numel() for p in net.detail.parameters()),
                         detail_input='112 video; aligned 224 first/last image, stored order; one shared encoder',
                         segmentation_loss='0.25 * 112 loss + 0.75 * 224 loss, same foreground Dice + 0.3 CE')
+    if args.regularize:
+        protocol.update(arm=protocol['arm']+'_regularized',
+                        regularize='TRAIN only: 65% rotation +/-7 deg, scale 0.90..1.10 with clipping guard; '
+                                   '70% gamma 0.82..1.18, gain 0.88..1.12, depth ramp +/-10%; cine-consistent')
     if (out/'protocol.json').exists() and read(out/'protocol.json') != protocol:
         raise ValueError('Existing run differs; use a new tag')
     write_json(out/'protocol.json', protocol)
@@ -263,6 +268,7 @@ def main():
     p.add_argument('--side', type=int, choices=(112, 160), default=112)
     p.add_argument('--biplane', action='store_true', help='Train views as pairs and couple EF to predicted contours')
     p.add_argument('--detail', action='store_true', help='Refine segmentation on aligned 224-pixel images')
+    p.add_argument('--regularize', action='store_true', help='Cine-consistent pose and gain augmentation on TRAIN')
     p.add_argument('--smoke', action='store_true', help='Development subset; never read TEST images or labels')
     args = p.parse_args()
     if not re.fullmatch('[a-zA-Z0-9_-]+', args.tag):
