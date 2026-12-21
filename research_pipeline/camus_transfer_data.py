@@ -31,15 +31,15 @@ def patients(root):
     return ids
 
 
-def fit_box(h, w):
-    r = 112 / max(h, w)
+def fit_box(h, w, side=112):
+    r = side / max(h, w)
     hh, ww = round(h * r), round(w * r)
-    return (112-hh)//2, (112-ww)//2, hh, ww
+    return (side-hh)//2, (side-ww)//2, hh, ww
 
 
-def resize(images, mask=False):
-    y, x, h, w = fit_box(*images.shape[-2:])
-    out = np.zeros((len(images), 112, 112), np.uint8 if mask else np.float32)
+def resize(images, mask=False, side=112):
+    y, x, h, w = fit_box(*images.shape[-2:], side)
+    out = np.zeros((len(images), side, side), np.uint8 if mask else np.float32)
     for dest, src in zip(out, images):
         dest[y:y+h, x:x+w] = cv2.resize(src, (w, h), interpolation=(
             cv2.INTER_NEAREST_EXACT if mask else cv2.INTER_AREA))
@@ -62,7 +62,7 @@ def endpoint_order(seq, ends, declared):
     raise ValueError('ED/ES images do not match the two ends of the recorded cine')
 
 
-def convert(root, folder, patient, view):
+def convert(root, folder, patient, view, side=112):
     import SimpleITK as sitk
     case = root / 'database_nifti' / patient
     stem = f'{patient}_{view}'
@@ -74,7 +74,7 @@ def convert(root, folder, patient, view):
                                        for f in [config, *files]]).encode()).hexdigest()
     if dst.is_file():
         with np.load(dst, allow_pickle=False) as data:
-            if str(data['stamp']) == stamp:
+            if str(data['stamp']) == stamp and int(data.get('side', 112)) == side:
                 return int(data['length'])
     info = dict(tuple(v.strip() for v in line.split(':', 1))
                 for line in config.read_text(encoding='utf-8-sig').splitlines() if ':' in line)
@@ -99,26 +99,33 @@ def convert(root, folder, patient, view):
     tmp = dst.with_suffix(f'.{os.getpid()}.tmp')
     with tmp.open('wb') as stream:
         np.savez(stream, length=len(seq), ef=ef, view=view, quality=info['ImageQuality'],
-                 video=(resize(seq.astype(np.float32)) / 255).astype(np.float16),
-                 masks=resize(gt, True), native=gt, spacing=np.array(spacing)[::-1],
+                 video=(resize(seq.astype(np.float32), side=side) / 255).astype(np.float16),
+                 masks=resize(gt, True, side=side), native=gt, spacing=np.array(spacing)[::-1], side=side,
                  ed_first=(order[0] == 0), cfg_corrected=(order != declared), stamp=stamp)
     os.replace(tmp, dst)
     return len(seq)
 
 
-def prepare(root, cache, split, *, lock=None, limit=None):
-    if split == 'testing' and (limit or not lock or not Path(lock).is_file()):
-        raise ValueError('No TEST preparation without a formal VAL lock')
+def prepare(root, cache, split, *, lock=None, limit=None, side=112):
+    if split == 'testing':
+        if limit is not None or not lock or not Path(lock).is_file():
+            raise ValueError('No TEST preparation without a formal VAL lock')
+        record = json.loads(Path(lock).read_text(encoding='utf-8'))
+        if (record.get('smoke') is not False or record.get('split') != 'validation'
+                or not re.fullmatch('[0-9a-f]{64}', record.get('sha256',''))):
+            raise ValueError('Invalid VAL lock')
+    if side not in (112, 160):
+        raise ValueError('Unsupported image size')
     import SimpleITK as sitk
     sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(1)
     cv2.setNumThreads(1)
     ids = patients(root)[split][:limit]
-    folder = cache / split
+    folder = (cache if side == 112 else cache / f'side{side}') / split
     folder.mkdir(parents=True, exist_ok=True)
     jobs = [(i, v) for i in ids for v in VIEWS]
     def one(job):
         try:
-            return convert(root, folder, *job)
+            return convert(root, folder, *job, side=side)
         except Exception as exc:
             raise RuntimeError(f'{job}: {exc}') from exc
     start = time.monotonic()
@@ -136,6 +143,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=DATA)
     parser.add_argument('--cache', type=Path, default=CACHE)
+    parser.add_argument('--side', type=int, choices=(112, 160), default=112)
     args = parser.parse_args()
     for name in ('training','validation'):
-        prepare(args.root, args.cache, name)
+        prepare(args.root, args.cache, name, side=args.side)

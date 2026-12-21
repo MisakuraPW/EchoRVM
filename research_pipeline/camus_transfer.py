@@ -9,15 +9,32 @@ from torch.nn import functional as F
 
 from models.video_mae import flat_sinusoid
 from .ar_jm import load
-from .camus_transfer_data import VIEWS
+from .camus_transfer_data import VIEWS, resize
+
+
+def phase_resample(video, lengths, size=32):
+    """Uniformly cover the supplied interval. No phase labels or padded values are used."""
+    if size < 2 or not lengths or min(lengths) < 2 or max(lengths) > video.shape[1]:
+        raise ValueError('Invalid half-cine extent')
+    last = torch.as_tensor(lengths, device=video.device)[:, None] - 1
+    # Integer numerator fixes both ends exactly, including very short clips.
+    numer = last * torch.arange(size, device=video.device)[None]
+    left = numer // (size-1)
+    right = torch.minimum(left + 1, last)
+    frac = ((numer % (size-1)).to(video.dtype) / (size-1))[:, :, None, None]
+    row = torch.arange(len(video), device=video.device)[:, None]
+    return torch.lerp(video[row, left], video[row, right], frac)
 
 
 class Cines:
     """The development data fit on a single GPU in fp16, without the native masks."""
-    def __init__(self, paths, device):
+    def __init__(self, paths, device, sampling='native'):
+        if sampling not in ('native', 'phase32'):
+            raise ValueError('Unsupported temporal sampling')
+        self.sampling = sampling
         self.paths = paths
         self.lengths, self.qualities, self.first, self.stamps = [], [], [], []
-        videos, masks, labels = [], [], []
+        videos, masks, labels, selection = [], [], [], []
         for i, path in enumerate(paths):
             with np.load(path, allow_pickle=False) as d:
                 view = VIEWS[i % 2]
@@ -25,6 +42,8 @@ class Cines:
                     raise ValueError('Missing or misordered CAMUS view')
                 videos.append(d['video'])
                 masks.append(d['masks'])
+                if videos[-1].shape[-1] != 112:
+                    selection.append(resize(d['native'], mask=True))
                 labels.append(float(d['ef']))
                 self.lengths.append(len(videos[-1]))
                 self.qualities.append(str(d['quality']))
@@ -36,8 +55,10 @@ class Cines:
             raise ValueError('Unpaired views')
         self.labels = torch.tensor(labels, device=device)
         self.masks = torch.as_tensor(np.stack(masks), device=device)
+        self.side = self.masks.shape[-1]
+        self.selection_masks = np.stack(selection) if selection else None
         length = math.ceil(max(self.lengths)/16)*16
-        self.video = torch.empty(len(paths), length, 112, 112, dtype=torch.float16, device=device)
+        self.video = torch.empty(len(paths), length, self.side, self.side, dtype=torch.float16, device=device)
         for i, v in enumerate(videos):
             self.video[i, :len(v)] = torch.as_tensor(v, device=device)
             if len(v) < length:
@@ -50,6 +71,9 @@ class Cines:
         idx = torch.tensor(ids, device=self.labels.device)
         x = self.video[idx, :math.ceil(lengths[0]/16)*16].float()
         y = self.masks[idx]
+        if self.sampling == 'phase32':
+            x = phase_resample(x, lengths)
+            lengths = [32]*len(ids)
         if train:
             x, y = translate(x, y)
         return ids, x, lengths, self.labels[idx], y.flatten(0, 1).long()
@@ -88,8 +112,34 @@ def expand_seg(seg):
     seg.num_classes = 4
 
 
-def model(source, device):
+def spatial_positions(pos, frames, old, new):
+    """Resize spatial positions separately in each tubelet; never interpolate along time."""
+    if pos.ndim != 3 or pos.shape[:2] != (1, frames*old*old):
+        raise ValueError('Position grid does not match the transferred model')
+    x = pos.detach().reshape(frames, old, old, -1).permute(0, 3, 1, 2)
+    x = F.interpolate(x, size=(new,new), mode='bicubic', align_corners=False)
+    x = x.permute(0, 2, 3, 1).reshape(1, frames*new*new, -1)
+    return nn.Parameter(x) if isinstance(pos, nn.Parameter) else x
+
+
+def adapt_grid(net, side):
+    enc, seg = net.backbone, net.seg
+    if side == enc.img_size:
+        return
+    t, old, width = enc.token_grid
+    if old != width or side % seg.patch_size or old != seg.grid_size:
+        raise ValueError('Unsupported spatial grid')
+    new = side//seg.patch_size
+    enc.pos_embed = spatial_positions(enc.pos_embed, t, old, new)
+    seg.pos_embed = spatial_positions(seg.pos_embed, 1, old, new)
+    enc.img_size, seg.grid_size = side, new
+    enc.patch_embed.grid_size = (t, new, new)
+    enc.patch_embed.num_patches = t*new*new
+
+
+def model(source, device, side=112):
     net = load(source)
+    adapt_grid(net, side)
     expand_seg(net.seg)
     net.requires_grad_(True).train()
     # The short-cine readout has no separate history token.
@@ -128,7 +178,7 @@ def forward(net, x, lengths):
         chunks.append(F.pad(out['frame_outputs'].mean(2), (0, 0, 0, 0, 0, count-k)))
     pred = read_ef(net.ef, torch.cat(chunks, 1), ll)
     planes = torch.stack((start, torch.cat(ends[::-1])), 1).flatten(0, 1)
-    logits = net.seg(planes, 14).float()
+    logits = net.seg(planes, x.shape[-1]//8).float()
     # Keep the original frame-level LV boundary residual against the pooled non-LV logit.
     gray = torch.stack((x[:, 0], x[torch.arange(count, device=x.device), ll-1]), 1).flatten(0, 1)
     margin = logits[:, 1] - logits[:, [0, 2, 3]].logsumexp(1)

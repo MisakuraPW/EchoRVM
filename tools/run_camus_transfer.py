@@ -178,11 +178,14 @@ def run(args, out, ckpt):
     torch.set_num_threads(2)
     torch.backends.cuda.matmul.allow_tf32 = True
     cache = args.output/'cache/v1'
-    train_paths, val_paths = [prepare(args.data_root, cache, name, limit=limit)
+    train_paths, val_paths = [prepare(args.data_root, cache, name, limit=limit, side=args.side)
                               for name,limit in [('training', 16 if args.smoke else None),
                                                  ('validation', 4 if args.smoke else None)]]
-    training, validation = Cines(train_paths, 'cuda'), Cines(val_paths, 'cuda')
-    net = model(args.source, 'cuda')
+    training = Cines(train_paths, 'cuda', args.sampling)
+    validation = Cines(val_paths, 'cuda', args.sampling)
+    if training.side != args.side or validation.side != args.side:
+        raise ValueError('Cache resolution mismatch')
+    net = model(args.source, 'cuda', side=args.side)
     files = [Path(__file__)] + sorted((ROOT/'research_pipeline').glob('camus_transfer*.py'))
     protocol = dict(arm='T6_CAMUS_shared', source_sha256=T6_HASH, seed=SEED, smoke=args.smoke,
                     code={p.name:file_hash(p) for p in files}, split=digest(patients(args.data_root)),
@@ -190,7 +193,10 @@ def run(args, out, ckpt):
                     val_views=len(val_paths), epochs=1 if args.smoke else 50, patience=12,
                     optimizer='AdamW, wd=0.01, warmup 3 epochs, cosine to 5%, clip norm 1, bf16',
                     rates=RATES, effective_views=BATCH, classes=['background','LV','MYO','LA'],
-                    input='stored half-cine; fit 112; L16 repeat last; separate view states; last <=64 real descriptors',
+                    sampling=args.sampling, side=args.side,
+                    input=f'stored half-cine; fit {args.side}; L16; separate view states; ' + (
+                        'linear, endpoint-preserving 32 positions in stored order' if args.sampling=='phase32'
+                        else 'repeat last; last <=64 real descriptors'),
                     shift='train only; integer [-4,3] x,y, same across cine, no loss of annotated foreground',
                     loss='1-soft foreground Dice + 0.3 CE + smoothL1(EF pp,beta=2)/20; per view',
                     selection='minimum VAL patient mean-view EF MAE pp + 0.5*(100-macro 112 Dice %), earliest tie',
@@ -212,8 +218,8 @@ def run(args, out, ckpt):
     write_json(out/'validation.json', val)
     names = ['protocol.json','runtime.json','history.csv','training.png','VAL_LOCK.json','validation.json']
     if not args.smoke:
-        paths = prepare(args.data_root, cache, 'testing', lock=out/'VAL_LOCK.json')
-        test = evaluate(net, Cines(paths, 'cuda'), micro, native=True)
+        paths = prepare(args.data_root, cache, 'testing', lock=out/'VAL_LOCK.json', side=args.side)
+        test = evaluate(net, Cines(paths, 'cuda', args.sampling), micro, native=True)
         if test['patients'] != 50 or test['native']['all']['frames'] != 200:
             raise RuntimeError('Incomplete official test coverage')
         write_json(out/'testing.json', test)
@@ -230,6 +236,8 @@ def main():
     p.add_argument('--data-root', type=Path, default=DATA)
     p.add_argument('--output', type=Path, default=OUT)
     p.add_argument('--tag', required=True)
+    p.add_argument('--sampling', choices=('native', 'phase32'), default='native')
+    p.add_argument('--side', type=int, choices=(112, 160), default=112)
     p.add_argument('--smoke', action='store_true', help='Development subset; never read TEST images or labels')
     args = p.parse_args()
     if not re.fullmatch('[a-zA-Z0-9_-]+', args.tag):

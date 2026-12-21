@@ -60,7 +60,7 @@ def summarize(rows, native=False):
 
 
 def native_masks(logits, shape):
-    y, x, h, w = fit_box(*shape)
+    y, x, h, w = fit_box(*shape, side=logits.shape[-1])
     crop = logits[:, :, y:y+h, x:x+w]
     return F.interpolate(crop, size=shape, mode='bilinear', align_corners=False).argmax(1).numpy()
 
@@ -70,13 +70,14 @@ def evaluate(net, data, micro, *, native=False):
     net.eval()
     n = len(data.paths)
     estimates = torch.empty(n, device=data.labels.device)
-    outputs = torch.empty(n, 2, 4, 112, 112, device=data.labels.device)
+    side = data.side
+    outputs = torch.empty(n, 2, 4, side, side, device=data.labels.device)
     for i in range(0, n, micro):
         ids, x, lengths, _, _ = data.batch(data.by_length[i:i+micro])
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=x.is_cuda):
             ef, logits = forward(net, x, lengths)
         estimates[ids] = ef
-        outputs[ids] = logits.view(-1, 2, 4, 112, 112)
+        outputs[ids] = logits.view(-1, 2, 4, side, side)
     if not torch.isfinite(outputs).all():
         raise RuntimeError('Nonfinite segmentation logits')
     labels = data.labels.cpu().numpy()[::2]
@@ -89,8 +90,14 @@ def evaluate(net, data, micro, *, native=False):
         for key, use in [('both_good_or_medium', ~poor), ('any_poor', poor)]:
             if use.any():
                 ef[key] = regression(labels[use], pred.mean(1)[use])
-    hard = outputs.argmax(2).cpu().numpy()
-    target = data.masks.cpu().numpy()
+    if side == 112:
+        hard = outputs.argmax(2).cpu().numpy()
+        target = data.masks.cpu().numpy()
+    else:
+        # Keep the same checkpoint selection grid across input resolutions.
+        small = F.interpolate(outputs.flatten(0,1), size=(112,112), mode='bilinear', align_corners=False)
+        hard = small.argmax(1).cpu().numpy()
+        target = data.selection_masks
     seg = summarize([measures(a,b) for a,b in zip(hard.reshape(-1,112,112), target.reshape(-1,112,112))])
     result = dict(patients=n//2, ef_pp=ef, segmentation112=seg,
                   score=ef['mean_views']['mae']+.5*(100-seg['macro']['dice_pct']))

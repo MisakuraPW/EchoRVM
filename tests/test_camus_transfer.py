@@ -80,6 +80,35 @@ class TransferTests(unittest.TestCase):
             self.assertFalse(x.grad[i,n:].any())
             self.assertTrue(x.grad[i,:n].any())
 
+    def test_resampling_uses_only_true_frames(self):
+        x = torch.arange(48).float().view(1, 48, 1, 1).repeat(4, 1, 1, 1)
+        lengths = [42, 32, 17, 10]
+        for i,t in enumerate(lengths):
+            x[i, t:] = 1.e6
+        y = cr.phase_resample(x, lengths)
+        for i,t in enumerate(lengths):
+            torch.testing.assert_close(y[i,:,0,0], torch.linspace(0, t-1, 32))
+            self.assertEqual(y[i,0,0,0], x[i,0,0,0])
+            self.assertEqual(y[i,-1,0,0], x[i,t-1,0,0])
+        with self.assertRaises(ValueError):
+            cr.phase_resample(x, [49, 32, 17, 10])
+
+    def test_spatial_transfer_does_not_mix_times(self):
+        x = torch.arange(8).float()[:,None,None].expand(8, 196, 4).reshape(1,-1,4)
+        positions = cr.spatial_positions(x, 8, 14, 20)
+        torch.testing.assert_close(positions.reshape(8,400,4), torch.arange(8).float()[:,None,None].expand(8,400,4))
+        p = cr.spatial_positions(nn.Parameter(x[:, :196]), 1, 14, 20)
+        self.assertTrue(isinstance(p, nn.Parameter) and p.requires_grad)
+        with self.assertRaises(ValueError):
+            cr.spatial_positions(x, 8, 16, 20)
+
+    def test_resolution_preserves_original_coordinates(self):
+        masks = np.zeros((2, 320, 160), np.uint8)
+        masks[:, 16:280, 40:122] = 2
+        small = data.resize(masks, mask=True, side=160)
+        logits = torch.nn.functional.one_hot(torch.from_numpy(small).long(), 4).movedim(-1, 1).float()
+        np.testing.assert_array_equal(metrics.native_masks(logits, (320,160)), masks)
+
     def test_recurrent_packing_is_case_independent(self):
         net = nn.Module()
         net.backbone = Backbone()
