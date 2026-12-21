@@ -32,7 +32,7 @@ def plan(tag,smoke):
     pre = read(control/'preflight.json')
     if (not pre['train_only_scales'] or pre['scales']!=t12.SCALES or stage['loss_scales']!=t12.SCALES
             or stage!=c['stages'][0] or read(control/'preflight_identity.json')['source']!=t12.SSL
-            or file_hash(req['source'])!=t12.SSL or req['source']!=stage['source']
+            or file_hash(req['source'])!=t12.SSL or not Path(req['source']).samefile(stage['source'])
             or verify_inputs(OLD)['source']!=t12.SSL or file_hash(ref.BASE/'DONE.json')!=ref.SEAL
             or not verify_done(ref.BASE) or file_hash(ref.CKPT/'T6.pt')!=ref.SOURCE
             or read(ref.BASE/'TEST_LOCK.json')['T6']!=ref.SOURCE):
