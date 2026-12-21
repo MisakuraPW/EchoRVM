@@ -11,6 +11,7 @@ from torch import nn
 from models.ef_readout import TemporalEFReadout
 from research_pipeline import camus_biplane as bp
 from research_pipeline import camus_augment as aug
+from research_pipeline import camus_single as single
 from research_pipeline import camus_transfer as cr
 from research_pipeline import camus_transfer_data as data
 from research_pipeline import camus_transfer_metrics as metrics
@@ -452,6 +453,34 @@ class TransferTests(unittest.TestCase):
             self.assertNotEqual(mono.detach().item(), ef.detach().item())
             with patch.object(cr, 'forward', return_value=(pred[perm], z.view(4,2,4,32,32)[perm].flatten(0,1))):
                 torch.testing.assert_close(cr.losses(net, reordered)[2], mono)
+
+    def test_single_view_choice_is_per_view_and_ignores_grades(self):
+        raw = np.array([38.,45.,62.,70.])
+        target = raw-1.
+        grades = ['Poor','Good','Medium','Good']
+        a = single.summarize_view(target,raw,target,grades)
+        b = single.summarize_view(target,raw,raw-.2,grades[::-1])
+        self.assertEqual(single.choose_view({'2CH':a,'4CH':b}),{'2CH':'fused','4CH':'direct'})
+        self.assertAlmostEqual(a['groups']['All']['fused']['mae'],.5)
+        self.assertEqual(a['groups']['Good+Medium']['direct']['n'],3)
+        np.testing.assert_allclose(a['ci95'],[-.5,-.5])
+        with self.assertRaisesRegex(ValueError,'panel'):
+            single.summarize_view(target,raw,raw,grades[1:])
+
+    def test_single_view_calls_never_contain_another_cine(self):
+        net = nn.Module()
+        net.backbone, net.seg = Backbone(), FourClasses()
+        net.refiner, net.ef = Refiner(), TemporalEFReadout(384)
+        calls = []
+        def batch(ids):
+            calls.append(ids)
+            return ids, torch.zeros(1,16,112,112), [16], None, None
+        views = SimpleNamespace(paths=list(range(4)), labels=torch.tensor([32.,32.,50.,50.]),
+                                qualities=['Good','Poor','Good','Medium'], detail=False, batch=batch)
+        result = single.isolated(net,views,torch.tensor([[.7,2.],[.84,-3.]]))
+        self.assertEqual(calls,[[0],[2],[1],[3]])
+        self.assertEqual(result['4CH']['groups']['Poor']['direct']['n'],1)
+        self.assertEqual(result['2CH']['groups']['Poor'],{})
 
     def test_native_distances_and_padding(self):
         a = np.zeros((15, 17), bool)

@@ -11,6 +11,8 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from research_pipeline.artifacts import (digest, export_results, file_hash, mark_done,
                                          run_lock, verify_done, write_json)
+from research_pipeline.camus_biplane import fit_train
+from research_pipeline.camus_single import choose_view, isolated
 from research_pipeline.camus_transfer import Cines, from_protocol
 from research_pipeline.camus_transfer_data import DATA, patients, prepare
 from research_pipeline.camus_transfer_metrics import LockedTestPairs, evaluate
@@ -93,6 +95,44 @@ def replay_test(args, folder, comparison=None):
                     test_pairs=comparison)
 
 
+def independent_readouts(args, folder, dest):
+    protocol = checked(folder, 'protocol.json')
+    if (protocol['smoke'] or protocol['source_sha256'] != T6_HASH or
+            digest(patients(args.data_root)) != protocol['split']):
+        raise ValueError('Invalid transfer protocol')
+    net = from_protocol(args.source, 'cuda', protocol)
+    model_lock = restore(net, args.output/'ckpt'/folder.name, folder, protocol)
+
+    def panel(split, lock=None):
+        paths = prepare(args.data_root, args.output/'cache/v1', split, lock=lock,
+                        side=protocol.get('side',112), detail=protocol.get('detail',False))
+        if len(paths) != (800 if split == 'training' else 100):
+            raise ValueError('Incomplete single-view replay')
+        return Cines(paths, 'cuda', protocol.get('sampling','native'))
+
+    train = panel('training')
+    dev_stamps = list(train.stamps)
+    fit = [list(fit_train(train, view=i)) for i in range(2)]
+    del train
+    if 'mono_fit' in protocol and protocol['mono_fit'] != fit:
+        raise ValueError('Changed training-only view calibration')
+    validation = panel('validation')
+    if digest(dev_stamps + validation.stamps) != protocol['dev']:
+        raise ValueError('Development data changed after model selection')
+    val = isolated(net, validation, torch.tensor(fit,device='cuda'))
+    del validation
+    lock = dict(split='validation', smoke=False, sha256=model_lock['sha256'], epoch=model_lock['epoch'],
+                name=folder.name, train_fit=fit, validation=val, selected=choose_view(val),
+                rule='One view at a time; use half direct + half single shape only for VAL MAE gain >= 0.20 pp')
+    path = dest/'single_val_lock.json'
+    if path.exists() and read(path) != lock:
+        raise ValueError('Changed single-view selection')
+    write_json(path,lock)
+    print('Single views locked on VAL',lock['selected'],flush=True)
+    test = isolated(net, panel('testing',path), torch.tensor(fit,device='cuda'))
+    write_json(dest/'single_test.json',dict(lock=file_hash(path), testing=test))
+
+
 def run(args, dest):
     selection, pairs = read(args.selection), read(args.paired)
     runs, arms = resolve(args.output, selection, pairs)
@@ -106,6 +146,10 @@ def run(args, dest):
     if comparison is not None:
         manifest.update(test_pairs='After VAL selection; 5000 paired patient draws, seed 20261221, '
                                    'percentile 95% intervals. Differences are candidate minus baseline.')
+    if args.isolated:
+        manifest['isolated'] = 'Supplement only; single cine per call for the VAL-selected model'
+        for name in ('camus_single.py','camus_biplane.py','camus_transfer.py','camus_detail.py'):
+            manifest['code'][name] = file_hash(Path(__file__).resolve().parents[1]/'research_pipeline'/name)
     if (dest/'protocol.json').exists() and read(dest/'protocol.json') != manifest:
         raise ValueError('Changed selection or protocol: use a separate tag')
     if verify_done(dest):
@@ -114,6 +158,9 @@ def run(args, dest):
         raise ValueError('Unexpected EchoNet checkpoint')
     write_json(dest/'protocol.json',manifest)
     records, names = [], ['protocol.json']
+    if args.isolated:
+        independent_readouts(args,runs[selection['selected']],dest)
+        names.extend(['single_val_lock.json','single_test.json'])
     paired_results = {}
     baseline = selection['baseline']
     for i,(name, folder) in enumerate(runs.items(),1):
@@ -164,6 +211,7 @@ def main():
     parser.add_argument('--source',type=Path,default=SOURCE)
     parser.add_argument('--data-root',type=Path,default=DATA)
     parser.add_argument('--tag',required=True)
+    parser.add_argument('--isolated',action='store_true',help='Also score the selected model one view at a time')
     args = parser.parse_args()
     if not re.fullmatch('[a-zA-Z0-9_-]+',args.tag):
         parser.error('Bad tag')
