@@ -49,7 +49,7 @@ def plan(tag, smoke):
     return validate(cfg), p
 
 
-def joint(cfg, p, dest, ckpt):
+def joint(cfg, p, dest, ckpt, *, check_exposure=t6.verify_exposure, base='JO2'):
     if not verify_done(layout(cfg,'JO')['result']):
         if shutil.disk_usage(ROOT).free < 14*2**30:
             raise OSError('Need 14 GiB free before starting the joint stage')
@@ -61,7 +61,7 @@ def joint(cfg, p, dest, ckpt):
             or summary['synthetic'] or summary['epoch']!=len(rows)):
         raise ValueError('Joint selection mismatch')
     if not p['smoke']:
-        t6.verify_exposure(rows, jm.table(cycle.ORIGINAL/'JO/metrics.csv'))
+        check_exposure(rows, jm.table(cycle.ORIGINAL/'JO/metrics.csv'))
     csv_rows(dest/'JO.csv', rows)
     torch.manual_seed(42)
     exp = jo.parent.experiment(cfg)
@@ -78,7 +78,7 @@ def joint(cfg, p, dest, ckpt):
         raise ValueError('Unexpected cycle mean')
     origin = dict(meta, sha256=file_hash(path), input=p['source'], train_s=summary['completed_train_seconds'],
                   val_s=summary['completed_validation_seconds'], identity=summary['protocol_sha256'])
-    lock_selection(dest/'JO2.json',origin)
+    lock_selection(dest/(base+'.json'),origin)
     return exp, initial, origin
 
 
@@ -278,7 +278,7 @@ def rename(obj, arm='T6'):
     return arm if isinstance(obj,str) and obj=='JAlign' else obj
 
 
-def evaluate(models, data, anchor, dest, split, smoke, *, arm='T6'):
+def evaluate(models, data, anchor, dest, split, smoke, *, arm='T6', val_check=None):
     # The old reporter owns the exact JR cohort, including the reference VAL replay checks.
     if split not in ('val','test') or (split=='test' and (smoke or not (dest/'TEST_LOCK.json').exists()
                                                         or not (dest/'decision.json').exists())):
@@ -293,7 +293,10 @@ def evaluate(models, data, anchor, dest, split, smoke, *, arm='T6'):
         if split=='val':
             for name in ('val_ef.csv','val_seg.csv'):
                 csv_rows(dest/name,rename(jm.table(temp/name),arm))
-            lock_selection(dest/'decision.json', t6.decision(out,arm))
+            decision = t6.decision(out,arm)
+            if val_check is not None:
+                val_check(dest,decision)
+            lock_selection(dest/'decision.json', decision)
     write_json(dest/(split+'.json'),out)
 
 
@@ -322,7 +325,8 @@ def run(cfg,p,dest,ckpt):
     finish(exp,initial,cfg,p,origin,dest,ckpt)
 
 
-def finish(exp, initial, cfg, p, origin, dest, ckpt, *, arm='T6', base='JO2', common=COMMON, formal=FORMAL):
+def finish(exp, initial, cfg, p, origin, dest, ckpt, *, arm='T6', base='JO2', common=COMMON, formal=FORMAL,
+           val_check=None):
     smoke = p['smoke']
     if (dest/'fitted.json').exists():
         fitted = read(dest/'fitted.json')
@@ -345,7 +349,7 @@ def finish(exp, initial, cfg, p, origin, dest, ckpt, *, arm='T6', base='JO2', co
         if not (dest/'timing.json').exists():
             write_json(dest/'timing.json',rename(report.timing(models,x),arm))
     if not (dest/'val.json').exists():
-        evaluate(models,exp.val,anchor,dest,'val',smoke,arm=arm)
+        evaluate(models,exp.val,anchor,dest,'val',smoke,arm=arm,val_check=val_check)
     if not smoke:
         lock_selection(dest/'TEST_LOCK.json',{arm:sha, 'JR':p['JR'], 'fitted':fitted,
                                               'decision':file_hash(dest/'decision.json')})
