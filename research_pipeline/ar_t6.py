@@ -93,16 +93,16 @@ def verify_exposure(rows, reference):
             raise ValueError('Invalid augmentation accounting')
 
 
-def decision(report):
+def decision(report, arm='T6'):
     a = report['full_video']['all']
     prefix = report['prefix_cohorts']['128']
     metrics = report['metrics']
     def diff(d):
-        return d['T6']-d['JR']
-    main = [diff(prefix['all']['M'])] + [a['T6'][k]['mae']-a['JR'][k]['mae'] for k in ('instant','last_real')]
-    first = a['T6']['first']['mae']-a['JR']['first']['mae']
+        return d[arm]-d['JR']
+    main = [diff(prefix['all']['M'])] + [a[arm][k]['mae']-a['JR'][k]['mae'] for k in ('instant','last_real')]
+    first = a[arm]['first']['mae']-a['JR']['first']['mae']
     low, high = (diff(prefix[key]['M']) for key in ('under50','50plus'))
-    d, g = [100*(metrics['T6'][k]-metrics['JR'][k]) for k in ('dice_mean','dice_global_mean')]
+    d, g = [100*(metrics[arm][k]-metrics['JR'][k]) for k in ('dice_mean','dice_global_mean')]
     ed, es = [diff(report['phase_pp'][key]) for key in ('ED','ES')]
     safe = first<=.05 and low<=.10 and high<=.05
     ef = min(main)<=-.03 and max(main)<=.01 and min(d,g)>=-.03

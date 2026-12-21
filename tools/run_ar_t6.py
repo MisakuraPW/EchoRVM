@@ -178,7 +178,7 @@ def coarse(net, cache, gray):
     return tuple(a.cuda() for a in (gray,margins,masks))
 
 
-def fit(exp, initial, cfg, p, origin, dest, ckpt):
+def fit(exp, initial, cfg, p, origin, dest, ckpt, *, base='JO2'):
     net = exp.model
     data = cfg['data']['seg_recipe']['data']
     em = jf._load_manifest(cfg['data']['ef_recipe']['data']['manifest'])
@@ -228,24 +228,24 @@ def fit(exp, initial, cfg, p, origin, dest, ckpt):
     if alt['lengths']!=tr['lengths'] or not torch.equal(tr['target'],alt['target']):
         raise ValueError('Unmatched EF examples')
     tr['tokens'][:,1].copy_(alt['tokens'][:,0])
-    write_json(dest/'features.json',dict(train=ti,val=vi,extra=alt['info'],runtime=runtime,jo2_seg=replay,
+    write_json(dest/'features.json',dict(train=ti,val=vi,extra=alt['info'],runtime=runtime,**{base.lower()+'_seg':replay},
                                          initial_jf=tr_cfg['initial'],frozen=tr_cfg['frozen_jod']))
     del alt
     _, ef = je.fit(net,tr,va,'JA',dest,ckpt,tr_cfg)
     if je.signature(net)!=tr_cfg['frozen_jod']:
         raise ValueError('JOD changed during readout training')
-    fitted = dict(JO2=origin['sha256'], JOD=chosen, JA=ef, JF=refiner)
+    fitted = {base:origin['sha256'], 'JOD':chosen, 'JA':ef, 'JF':refiner}
     lock_selection(dest/'fitted.json', fitted)
     return fitted
 
 
-def assemble(exp, ckpt, fitted):
+def assemble(exp, ckpt, fitted, *, arm='T6', base='JO2'):
     net = exp.model
     for k, path in [('JOD',ckpt/'JOD/best.pt'),('JF',ckpt/'JF/best.pt'),('JA',ckpt/'JA.pt')]:
         if file_hash(path)!=fitted[k]['sha256']:
             raise ValueError('Changed checkpoint: '+k)
         saved = torch.load(path,map_location='cpu',weights_only=False)
-        source = fitted['JO2'] if k=='JOD' else fitted['JOD']['sha256']
+        source = fitted[base] if k=='JOD' else fitted['JOD']['sha256']
         if saved['source']!=source or saved['epoch']!=fitted[k]['epoch']:
             raise ValueError('Unexpected training source')
         if k=='JOD':
@@ -259,7 +259,7 @@ def assemble(exp, ckpt, fitted):
     net.ef.full_mass = True
     net.eval().requires_grad_(False)
     eps, = {m.eps for m in net.seg.modules() if isinstance(m,torch.nn.LayerNorm)}
-    package = ckpt/'T6.pt'
+    package = ckpt/(arm+'.pt')
     if not package.exists():
         atomic_torch_save(dict(version=live.FULL_MASS_VERSION,config=json.loads(json.dumps(exp.native_config)),
                                seg_eps=eps,model=net.state_dict(),sources=fitted),package)
@@ -269,31 +269,31 @@ def assemble(exp, ckpt, fitted):
     return new, file_hash(package)
 
 
-def rename(obj):
+def rename(obj, arm='T6'):
     """Reuse JAlign's paired whole-stream report, without mislabeling the candidate."""
     if isinstance(obj, dict):
-        return {k.replace('JAlign','T6'):rename(v) for k,v in obj.items()}
+        return {k.replace('JAlign',arm):rename(v,arm) for k,v in obj.items()}
     if isinstance(obj, list):
-        return [rename(v) for v in obj]
-    return 'T6' if isinstance(obj,str) and obj=='JAlign' else obj
+        return [rename(v,arm) for v in obj]
+    return arm if isinstance(obj,str) and obj=='JAlign' else obj
 
 
-def evaluate(models, data, anchor, dest, split, smoke):
+def evaluate(models, data, anchor, dest, split, smoke, *, arm='T6'):
     # The old reporter owns the exact JR cohort, including the reference VAL replay checks.
     if split not in ('val','test') or (split=='test' and (smoke or not (dest/'TEST_LOCK.json').exists()
                                                         or not (dest/'decision.json').exists())):
         raise ValueError('No locked candidate')
     temp = dest/'paired'
     temp.mkdir(exist_ok=True)
-    out = rename(report.evaluate(models,data,anchor,temp,split,smoke))
+    out = rename(report.evaluate(models,data,anchor,temp,split,smoke),arm)
     if not smoke:
         expected = (1279,1131,1288,2576) if split=='val' else (1267,1104,1276,2552)
         if tuple(out['coverage'][k] for k in ('ef','ef128','seg','targets'))!=expected:
             raise ValueError('Wrong natural cohort')
         if split=='val':
             for name in ('val_ef.csv','val_seg.csv'):
-                csv_rows(dest/name,rename(jm.table(temp/name)))
-            lock_selection(dest/'decision.json', t6.decision(out))
+                csv_rows(dest/name,rename(jm.table(temp/name),arm))
+            lock_selection(dest/'decision.json', t6.decision(out,arm))
     write_json(dest/(split+'.json'),out)
 
 
@@ -308,7 +308,7 @@ def plot(dest, fitted, origin):
             ('JA','M','JA: VAL M128 (pp)'), ('JF','dice','JF: VAL patient Dice')],strict=True):
         rows = jm.table(dest/(stage+'.csv' if stage in ('JO','JA') else stage+'/metrics.csv'))
         ax.plot([int(r['epoch']) for r in rows],[float(r[col]) for r in rows],color='#006b70',marker='.')
-        epochs = origin['pair'] if stage=='JO' else [fitted[stage]['epoch']]
+        epochs = (origin['epochs'] if 'epochs' in origin else origin['pair']) if stage=='JO' else [fitted[stage]['epoch']]
         for epoch in epochs:
             ax.axvline(epoch,color='#ad4924',ls=':')
         ax.set(xlabel='Epoch',title=title)
@@ -318,17 +318,21 @@ def plot(dest, fitted, origin):
 
 def run(cfg,p,dest,ckpt):
     lock_selection(dest/'protocol.json',p)
-    smoke = p['smoke']
     exp, initial, origin = joint(cfg,p,dest,ckpt)
+    finish(exp,initial,cfg,p,origin,dest,ckpt)
+
+
+def finish(exp, initial, cfg, p, origin, dest, ckpt, *, arm='T6', base='JO2', common=COMMON, formal=FORMAL):
+    smoke = p['smoke']
     if (dest/'fitted.json').exists():
         fitted = read(dest/'fitted.json')
-        if fitted['JO2']!=origin['sha256']:
-            raise ValueError('Changed JO2 anchor')
+        if fitted[base]!=origin['sha256']:
+            raise ValueError('Changed joint anchor')
     else:
-        fitted = fit(exp,initial,cfg,p,origin,dest,ckpt)
+        fitted = fit(exp,initial,cfg,p,origin,dest,ckpt,base=base)
         gc.collect()
         torch.cuda.empty_cache()
-    new, sha = assemble(exp,ckpt,fitted)
+    new, sha = assemble(exp,ckpt,fitted,arm=arm,base=base)
     models = dict(JR=live.load(report.SOURCE,'cuda'), JAlign=new)
     case = next(c for c in jf._load_manifest(cfg['data']['ef_recipe']['data']['manifest'])['train']
                 if c['frames']>=256)
@@ -339,15 +343,15 @@ def run(cfg,p,dest,ckpt):
     if not smoke:
         plot(dest,fitted,origin)
         if not (dest/'timing.json').exists():
-            write_json(dest/'timing.json',rename(report.timing(models,x)))
+            write_json(dest/'timing.json',rename(report.timing(models,x),arm))
     if not (dest/'val.json').exists():
-        evaluate(models,exp.val,anchor,dest,'val',smoke)
+        evaluate(models,exp.val,anchor,dest,'val',smoke,arm=arm)
     if not smoke:
-        lock_selection(dest/'TEST_LOCK.json',dict(T6=sha,JR=p['JR'],fitted=fitted,
-                                                 decision=file_hash(dest/'decision.json')))
+        lock_selection(dest/'TEST_LOCK.json',{arm:sha, 'JR':p['JR'], 'fitted':fitted,
+                                              'decision':file_hash(dest/'decision.json')})
         if not (dest/'test.json').exists():
-            evaluate(models,jo.parent.heldout(cfg,exp),anchor,dest,'test',False)
-    mark_done(dest,COMMON if smoke else FORMAL)
+            evaluate(models,jo.parent.heldout(cfg,exp),anchor,dest,'test',False,arm=arm)
+    mark_done(dest,common if smoke else formal)
 
 
 def main():
