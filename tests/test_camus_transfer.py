@@ -165,6 +165,22 @@ class TransferTests(unittest.TestCase):
             cr.from_protocol('t6', 'cpu', {})
             self.assertFalse(build.call_args.kwargs['view_detail'])
 
+    def test_wide_context_keeps_initial_output_and_receives_mask_gradients(self):
+        low = torch.randn(4, 4, 16, 16, requires_grad=True)
+        img = torch.rand(4, 32, 32)
+        detail = cr.ContourDetail(deep=True)
+        torch.testing.assert_close(detail(img,low), cr.ContourDetail()(img,low))
+        with torch.no_grad():
+            detail.exit[-1].weight.normal_()
+        z = detail(img,low)
+        cr.seg_loss(z,torch.randint(4,(4,32,32))).backward()
+        for layer in (detail.whole, detail.restore_context):
+            self.assertGreater(float(layer[0].weight.grad.norm()), 0.)
+        self.assertGreater(float(low.grad.norm()),0.)
+        with patch.object(cr, 'model') as build:
+            cr.from_protocol('t6','cpu',dict(detail=True,deep_detail=True))
+            self.assertTrue(build.call_args.kwargs['deep_detail'])
+
     def test_detail_original_grid_letterbox(self):
         # Odd letterbox width must be scaled, not recomputed and rounded a second time.
         src = np.zeros((2,173,237), np.uint8)

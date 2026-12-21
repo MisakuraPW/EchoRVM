@@ -165,9 +165,9 @@ def adapt_grid(net, side):
 
 
 def model(source, device, side=112, geometry=None, detail=False, align_tail=False, mono_fit=None,
-          view_detail=False):
-    if view_detail and not detail:
-        raise ValueError('View-specific output requires the detail head')
+          view_detail=False, deep_detail=False):
+    if (view_detail or deep_detail) and not detail:
+        raise ValueError('View-specific or deep output requires the detail head')
     net = load(source)
     net.align_tail = align_tail
     adapt_grid(net, side)
@@ -182,14 +182,15 @@ def model(source, device, side=112, geometry=None, detail=False, align_tail=Fals
             raise ValueError('Single-view training is auxiliary to the biplane model')
         net.register_buffer('mono_fit', torch.tensor(mono_fit, dtype=torch.float32))
     if detail:
-        net.detail = ContourDetail(view_detail=view_detail)
+        net.detail = ContourDetail(view_detail=view_detail, deep=deep_detail)
     return net.to(device)
 
 
 def from_protocol(source, device, protocol):
     return model(source, device, side=protocol.get('side',112), geometry=protocol.get('geometry_fit'),
                  detail=protocol.get('detail',False), align_tail=protocol.get('align_tail',False),
-                 mono_fit=protocol.get('mono_fit'), view_detail=protocol.get('view_detail',False))
+                 mono_fit=protocol.get('mono_fit'), view_detail=protocol.get('view_detail',False),
+                 deep_detail=protocol.get('deep_detail',False))
 
 
 def refine(net, image, coarse, ids):
