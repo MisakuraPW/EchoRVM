@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from research_pipeline.artifacts import (digest, export_results, file_hash, mark_done,
                                          run_lock, verify_done, write_json)
+from research_pipeline.camus_biplane import fit_train
 from research_pipeline.camus_transfer import Cines, losses, model, probe
 from research_pipeline.camus_transfer_data import DATA, prepare, patients
 from research_pipeline.camus_transfer_metrics import evaluate
@@ -45,7 +46,13 @@ def optimizer(net):
 def train(net, opt, data, epoch, epochs, micro):
     net.train()
     torch.manual_seed(SEED+epoch)
-    order = np.random.default_rng(SEED+epoch).permutation(len(data.paths)).tolist()
+    rng = np.random.default_rng(SEED+epoch)
+    if hasattr(net, 'geometry'):
+        if micro % 2:
+            raise ValueError('A paired microbatch must contain both views')
+        order = [2*int(p)+v for p in rng.permutation(len(data.paths)//2) for v in (0,1)]
+    else:
+        order = rng.permutation(len(data.paths)).tolist()
     if len(order) % BATCH or BATCH % micro:
         raise ValueError('Incomplete update')
     n = len(order)//BATCH
@@ -125,7 +132,7 @@ def fit(args, net, train_set, val, ckpt, out, protocol):
         metrics = evaluate(net, val, micro)
         score = metrics['score']
         dice = metrics['segmentation112']
-        mae = metrics['ef_pp']['mean_views']['mae']
+        mae = metrics['ef_pp'][metrics['primary']]['mae']
         if not all(math.isfinite(x) for x in (score, total, mae)):
             raise RuntimeError('Invalid epoch')
         row = dict(epoch=epoch, loss=total, seg_loss=seg, ef_smooth_l1=ef, lr=lr, score=score,
@@ -185,8 +192,10 @@ def run(args, out, ckpt):
     validation = Cines(val_paths, 'cuda', args.sampling)
     if training.side != args.side or validation.side != args.side:
         raise ValueError('Cache resolution mismatch')
-    net = model(args.source, 'cuda', side=args.side)
-    files = [Path(__file__)] + sorted((ROOT/'research_pipeline').glob('camus_transfer*.py'))
+    geometry = fit_train(training) if args.biplane else None
+    net = model(args.source, 'cuda', side=args.side, geometry=geometry)
+    files = [Path(__file__), ROOT/'research_pipeline/camus_biplane.py']
+    files += sorted((ROOT/'research_pipeline').glob('camus_transfer*.py'))
     protocol = dict(arm='T6_CAMUS_shared', source_sha256=T6_HASH, seed=SEED, smoke=args.smoke,
                     code={p.name:file_hash(p) for p in files}, split=digest(patients(args.data_root)),
                     dev=digest(training.stamps+validation.stamps), train_views=len(train_paths),
@@ -203,6 +212,12 @@ def run(args, out, ckpt):
                     test='official held-out patients, one locked checkpoint, both native ED/ES ends per view',
                     native='crop padding, bilinear logits; Dice/IoU mean over images & foreground classes',
                     surface='mm, max directional HD95 and mean directional ASD; omit empty surfaces and count them')
+    if args.biplane:
+        protocol.update(arm='T6_CAMUS_paired', geometry_fit=list(geometry),
+                        geometry='TRAIN affine on LV mask change; predicted LV probability squared at inference',
+                        primary='joint_biplane = 0.5 mean_views + 0.5 shape',
+                        loss='seg as T6_CAMUS_shared + (smoothL1(view) + smoothL1(joint_biplane))/40, beta=2',
+                        selection='minimum VAL joint_biplane MAE pp + 0.5*(100-macro 112 Dice %), earliest tie')
     if (out/'protocol.json').exists() and read(out/'protocol.json') != protocol:
         raise ValueError('Existing run differs; use a new tag')
     write_json(out/'protocol.json', protocol)
@@ -224,7 +239,7 @@ def run(args, out, ckpt):
             raise RuntimeError('Incomplete official test coverage')
         write_json(out/'testing.json', test)
         names.append('testing.json')
-        print('Locked TEST', test['ef_pp']['mean_views'], test['native']['all']['macro'], flush=True)
+        print('Locked TEST', test['ef_pp'][test['primary']], test['native']['all']['macro'], flush=True)
     mark_done(out, names)
     verify_done(out)
     print('CAMUS complete', out, flush=True)
@@ -238,6 +253,7 @@ def main():
     p.add_argument('--tag', required=True)
     p.add_argument('--sampling', choices=('native', 'phase32'), default='native')
     p.add_argument('--side', type=int, choices=(112, 160), default=112)
+    p.add_argument('--biplane', action='store_true', help='Train views as pairs and couple EF to predicted contours')
     p.add_argument('--smoke', action='store_true', help='Development subset; never read TEST images or labels')
     args = p.parse_args()
     if not re.fullmatch('[a-zA-Z0-9_-]+', args.tag):

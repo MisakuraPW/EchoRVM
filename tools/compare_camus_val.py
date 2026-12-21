@@ -1,0 +1,119 @@
+"""Replay locked CAMUS weights on VAL only, with paired differences by cine length."""
+import argparse
+import math
+from pathlib import Path
+import re
+import sys
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools.run_camus_transfer import OUT, SOURCE, T6_HASH, read, restore
+from research_pipeline.camus_transfer_data import DATA, patients, prepare
+from research_pipeline.camus_transfer import Cines, model
+from research_pipeline.camus_transfer_metrics import evaluate
+from research_pipeline.artifacts import digest, file_hash, write_json
+
+
+def paired(a, b, use):
+    """Resample patients, never individual images or repeated EF estimates."""
+    x, y = np.asarray(a, float)[use], np.asarray(b, float)[use]
+    if len(x) == 0:
+        return dict(n=0)
+    delta = y-x
+    idx = np.random.default_rng(20261221).integers(len(x), size=(5000,len(x)))
+    ci = np.quantile(delta[idx].mean(1), [.025,.975])
+    return dict(n=len(x), baseline=float(x.mean()), candidate=float(y.mean()),
+                delta=float(delta.mean()), ci95=ci.tolist())
+
+
+def compare(a, b):
+    for key in ('length', 'ef', 'poor'):
+        if not np.array_equal(a[key], b[key]):
+            raise ValueError('Mismatched VAL patients or views')
+    total = len(a['mae'])
+    short = (a['length'] <= 16).any(axis=1)
+    partitions = {'all':np.ones(total,bool), 'any_at_most_16':short, 'both_over_16':~short}
+    result = {}
+    for name, use in partitions.items():
+        entry = dict(mae=paired(a['mae'],b['mae'],use),
+                     dice_pct=paired(a['dice'].mean(1),b['dice'].mean(1),use),
+                     mean_true_ef=float(a['ef'][use].mean()) if use.any() else None,
+                     any_poor=int(a['poor'][use].any(1).sum()))
+        if 'transfer_only' in a:
+            entry['same_formula_without_joint_training'] = paired(a['transfer_only'],b['mae'],use)
+        result[name] = entry
+    for i, view in enumerate(('2CH','4CH')):
+        length = a['length'][:,i]
+        result[view] = {}
+        for key, use in [('all', np.ones(total,bool)), ('at_most_16',length<=16),
+                         ('over_16',length>16), ('good_medium', ~a['poor'][:,i]), ('poor',a['poor'][:,i])]:
+            result[view][key] = dict(single_view_mae=paired(a['per_view'][:,i],b['per_view'][:,i],use),
+                                     dice_pct=paired(a['dice'][:,i],b['dice'][:,i],use))
+    return result
+
+
+def replay(args, tag, reference_fit=None):
+    out = args.output/'result'/tag
+    protocol = read(out/'protocol.json')
+    if (protocol['smoke'] or protocol['source_sha256'] != T6_HASH
+            or digest(patients(args.data_root)) != protocol['split']):
+        raise ValueError('Incompatible CAMUS run')
+    side = protocol.get('side',112)
+    paths = prepare(args.data_root, args.output/'cache/v1', 'validation', side=side)
+    data = Cines(paths, 'cuda', protocol.get('sampling','native'))
+    if len(paths) != 100:
+        raise ValueError('Not all validation views are present')
+    net = model(args.source, 'cuda', side=side, geometry=protocol.get('geometry_fit'))
+    lock = restore(net, args.output/'ckpt'/tag, out, protocol)
+    rows = {}
+    metrics = evaluate(net, data, read(out/'runtime.json')['micro'], native=True,
+                       validation_rows=rows, reference_fit=reference_fit)
+    prev = read(out/'validation.json')
+    for actual, expected in [(metrics['score'],lock['score']),
+                             (metrics['native']['all']['macro']['dice_pct'],
+                              prev['native']['all']['macro']['dice_pct'])]:
+        if not math.isclose(actual,expected,abs_tol=1.e-4):
+            raise RuntimeError(f'VAL replay mismatch {actual} vs {expected}')
+    print(f'{tag} VAL replay passed: {lock["epoch"]}', flush=True)
+    return rows, lock['sha256']
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--baseline', required=True)
+    p.add_argument('--candidate', required=True, nargs='+')
+    p.add_argument('--data-root', type=Path, default=DATA)
+    p.add_argument('--source', type=Path, default=SOURCE)
+    p.add_argument('--output', type=Path, default=OUT)
+    p.add_argument('--name', required=True)
+    args = p.parse_args()
+    if not all(re.fullmatch('[A-Za-z0-9_-]+', v) for v in (args.name, args.baseline, *args.candidate)):
+        p.error('Invalid tag')
+    if file_hash(args.source) != T6_HASH:
+        raise ValueError('Source mismatch')
+    torch.set_num_threads(2)
+    torch.backends.cuda.matmul.allow_tf32 = True
+    dest = args.output/'comparisons'/f'{args.name}.json'
+    if dest.exists():
+        raise FileExistsError(dest)
+    configs = {tag:read(args.output/'result'/tag/'protocol.json') for tag in [args.baseline,*args.candidate]}
+    side = configs[args.baseline].get('side',112)
+    fits = {tuple(c['geometry_fit']) for c in configs.values() if c.get('side',112)==side and c.get('geometry_fit')}
+    ref = next(iter(fits)) if len(fits)==1 else None
+    baseline, sha = replay(args, args.baseline, ref)
+    report = dict(baseline=args.baseline, sha256=sha, split='validation', counts='patients',
+                  bootstrap='5000 paired patient resamples; descriptive after model selection', arms={})
+    for tag in args.candidate:
+        rows, candidate_sha = replay(args, tag)
+        control = baseline
+        if configs[tag].get('side',112) != side or tuple(configs[tag].get('geometry_fit',[])) != ref:
+            control = {k:v for k,v in baseline.items() if k != 'transfer_only'}
+        report['arms'][tag] = dict(sha256=candidate_sha, paired=compare(control,rows))
+    write_json(dest,report)
+    print(dest,file_hash(dest),flush=True)
+
+
+if __name__ == '__main__':
+    main()

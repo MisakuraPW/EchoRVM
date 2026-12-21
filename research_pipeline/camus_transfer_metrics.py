@@ -5,6 +5,7 @@ from torch.nn import functional as F
 from scipy.ndimage import binary_erosion
 from scipy.spatial import cKDTree
 
+from .camus_biplane import biplane
 from .camus_transfer import forward
 from .camus_transfer_data import CLASSES, VIEWS, fit_box
 
@@ -66,8 +67,11 @@ def native_masks(logits, shape):
 
 
 @torch.inference_mode()
-def evaluate(net, data, micro, *, native=False):
+def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_fit=None):
     net.eval()
+    if validation_rows is not None and (not native or any(
+            p.parent.name != 'validation' for p in data.paths)):
+        raise ValueError('Only native VAL replay supports case-level comparisons')
     n = len(data.paths)
     estimates = torch.empty(n, device=data.labels.device)
     side = data.side
@@ -83,13 +87,21 @@ def evaluate(net, data, micro, *, native=False):
     labels = data.labels.cpu().numpy()[::2]
     pred = estimates.cpu().numpy().reshape(-1, 2)
     ef = {v: regression(labels, pred[:, i]) for i, v in enumerate(VIEWS)}
-    ef['mean_views'] = regression(labels, pred.mean(1))
+    estimate = pred.mean(1)
+    ef['mean_views'] = regression(labels, estimate)
+    primary = 'mean_views'
+    if hasattr(net, 'geometry'):
+        geometry = biplane(outputs.flatten(0,1), net.geometry).cpu().numpy()
+        ef['shape'] = regression(labels, geometry)
+        estimate = .5*(geometry+estimate)
+        primary = 'joint_biplane'
+        ef[primary] = regression(labels, estimate)
     if native:
         # Worst quality of the two views defines each patient stratum.
         poor = np.array([str(q).lower() == 'poor' for q in data.qualities]).reshape(-1,2).any(1)
         for key, use in [('both_good_or_medium', ~poor), ('any_poor', poor)]:
             if use.any():
-                ef[key] = regression(labels[use], pred.mean(1)[use])
+                ef[key] = regression(labels[use], estimate[use])
     if side == 112:
         hard = outputs.argmax(2).cpu().numpy()
         target = data.masks.cpu().numpy()
@@ -99,8 +111,8 @@ def evaluate(net, data, micro, *, native=False):
         hard = small.argmax(1).cpu().numpy()
         target = data.selection_masks
     seg = summarize([measures(a,b) for a,b in zip(hard.reshape(-1,112,112), target.reshape(-1,112,112))])
-    result = dict(patients=n//2, ef_pp=ef, segmentation112=seg,
-                  score=ef['mean_views']['mae']+.5*(100-seg['macro']['dice_pct']))
+    result = dict(patients=n//2, ef_pp=ef, primary=primary, segmentation112=seg,
+                  score=ef[primary]['mae']+.5*(100-seg['macro']['dice_pct']))
     if native:
         outputs = outputs.cpu()
         groups = {'all': [], 'ED': [], 'ES': [], '2CH': [], '4CH': []}
@@ -114,4 +126,15 @@ def evaluate(net, data, micro, *, native=False):
                 for key in ('all', phase, VIEWS[i % 2]):
                     groups[key].append(row)
         result['native'] = {k:summarize(v, True) for k,v in groups.items()}
+        if validation_rows is not None:
+            dice = np.array([[v[2] for v in row] for row in groups['all']]).mean(1)
+            validation_rows.update(
+                length=np.array(data.lengths).reshape(-1, 2), ef=labels,
+                mae=abs(estimate-labels), dice=dice.reshape(-1, 2, 2).mean(2)*100,
+                per_view=abs(pred-labels[:, None]),
+                poor=np.array([q.lower() == 'poor' for q in data.qualities]).reshape(-1, 2))
+            if reference_fit is not None:
+                reference = torch.tensor(reference_fit, dtype=torch.float32)
+                shape = biplane(outputs.flatten(0,1), reference).numpy()
+                validation_rows['transfer_only'] = abs(.5*(pred.mean(1)+shape)-labels)
     return result

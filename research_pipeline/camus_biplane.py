@@ -1,0 +1,64 @@
+"""A training-only fit of a biplane change proxy, then joint EF/contour adaptation.
+
+This proxy is not a Simpson volume measurement. Its ratios are dimensionless;
+the endpoint with larger predicted area/sqrt(length) is the reference per view.
+"""
+import math
+
+import torch
+
+
+def change(masks):
+    """[patient, view, endpoint, height, width] -> one volume-change proxy in pp."""
+    if masks.ndim != 5 or masks.shape[1:3] != (2, 2):
+        raise ValueError('Expected two views and two endpoints for each patient')
+    h, w = masks.shape[-2:]
+    y = torch.linspace(-1, 1, h, device=masks.device)[:, None]
+    x = torch.linspace(-1, 1, w, device=masks.device)[None, :]
+    m = masks.float().flatten(0, 2)
+    area = m.sum((-1, -2)).clamp_min(1.)
+    weights = m/area[:, None, None]
+    dx = x - (weights*x).sum((-1, -2), keepdim=True)
+    dy = y - (weights*y).sum((-1, -2), keepdim=True)
+    xx = (weights*dx.square()).sum((-1, -2))
+    yy = (weights*dy.square()).sum((-1, -2))
+    xy = (weights*dx*dy).sum((-1, -2))
+    # Principal spread provides a rotation-invariant long-axis proxy.
+    major = .5*(xx + yy + ((xx-yy).square()+4*xy.square()+1.e-12).sqrt())
+    length = major.clamp_min(1.e-5).sqrt().view(-1, 2, 2)
+    area = area.view(-1, 2, 2)
+    # A_2 * A_4 / sqrt(L_2 * L_4); constant factors cancel between phases.
+    log_r = (area.log().diff(dim=-1) - .5*length.log().diff(dim=-1)).squeeze(-1)
+    return 100 * (-torch.expm1(-log_r.abs().sum(1)))
+
+
+def fit_train(data):
+    """Derive the affine map once from TRAIN masks and EF. No model predictions or VAL."""
+    if not data.paths or any(p.parent.name != 'training' for p in data.paths):
+        raise ValueError('The biplane scale is fit on training patients only')
+    masks = data.masks.reshape(-1, 2, 2, data.side, data.side)
+    x = torch.cat([change(block == 1) for block in masks.split(32)]).double()
+    y = data.labels[::2].double()
+    if len(x) != len(y) or len(x) < 4 or not torch.equal(y, data.labels[1::2].double()):
+        raise ValueError('Unpaired EF labels')
+    xc = x-x.mean()
+    slope = float((xc*(y-y.mean())).sum()/xc.square().sum())
+    intercept = float(y.mean()-slope*x.mean())
+    if not math.isfinite(intercept) or not 0 < slope < 3:
+        raise ValueError('Invalid training geometry fit')
+    return round(slope, 6), round(intercept, 6)
+
+
+def biplane(logits, params):
+    """Rows in patient order: 2CH first/last then 4CH first/last, no annotations."""
+    prob = logits.float().softmax(1)[:, 1].square()
+    raw = change(prob.reshape(-1, 2, 2, *prob.shape[-2:]))
+    return params[0]*raw + params[1]
+
+
+def pair_order(ids):
+    order = sorted(range(len(ids)), key=ids.__getitem__)
+    if (len(ids) % 2 or len(set(ids)) != len(ids) or any(
+            ids[i] % 2 or ids[i]+1 != ids[j] for i,j in zip(order[::2], order[1::2]))):
+        raise ValueError('Incomplete biplane batch')
+    return order

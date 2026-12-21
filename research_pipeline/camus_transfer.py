@@ -9,6 +9,7 @@ from torch.nn import functional as F
 
 from models.video_mae import flat_sinusoid
 from .ar_jm import load
+from .camus_biplane import biplane, pair_order
 from .camus_transfer_data import VIEWS, resize
 
 
@@ -137,13 +138,15 @@ def adapt_grid(net, side):
     enc.patch_embed.num_patches = t*new*new
 
 
-def model(source, device, side=112):
+def model(source, device, side=112, geometry=None):
     net = load(source)
     adapt_grid(net, side)
     expand_seg(net.seg)
     net.requires_grad_(True).train()
     # The short-cine readout has no separate history token.
     net.ef.history_type.requires_grad_(False)
+    if geometry is not None:
+        net.register_buffer('geometry', torch.tensor(geometry, dtype=torch.float32))
     return net.to(device)
 
 
@@ -188,10 +191,17 @@ def forward(net, x, lengths):
 
 
 def losses(net, batch):
-    _, x, lengths, labels, y = batch
+    ids, x, lengths, labels, y = batch
     with torch.autocast('cuda', dtype=torch.bfloat16, enabled=x.is_cuda):
         pred, z = forward(net, x, lengths)
     ef = F.smooth_l1_loss(pred, labels, beta=2.)
+    if hasattr(net, 'geometry'):
+        # Undo packing before coupling the two distinct acquisitions of each case.
+        order = pair_order(ids)
+        mean = pred[order].view(-1,2).mean(1)
+        paired = z.view(len(order), 2, 4, *z.shape[-2:])[order].flatten(0,1)
+        fused = .5*(mean + biplane(paired, net.geometry))
+        ef = .5*ef + .5*F.smooth_l1_loss(fused, labels[order][::2], beta=2.)
     target = (y[:, None] == torch.arange(1, 4, device=x.device)[None, :, None, None]).float()
     prob = z.softmax(1)[:, 1:]
     dice = (2*(target*prob).sum((2,3)) + 1)/((target+prob).sum((2,3))+1)
@@ -206,6 +216,11 @@ def probe(net, data, effective):
         if b > effective:
             continue
         ids = data.by_length[:b]
+        if hasattr(net, 'geometry'):
+            if b < 2:
+                continue
+            patients = list(dict.fromkeys(i//2 for i in data.by_length))
+            ids = [2*p+v for p in patients[:b//2] for v in (0, 1)]
         try:
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats()

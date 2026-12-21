@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -8,11 +9,13 @@ import torch
 from torch import nn
 
 from models.ef_readout import TemporalEFReadout
+from research_pipeline import camus_biplane as bp
 from research_pipeline import camus_transfer as cr
 from research_pipeline import camus_transfer_data as data
 from research_pipeline import camus_transfer_metrics as metrics
 from research_pipeline.ar_jf import Refiner
 from tests.test_ar_jm import Backbone
+from tools import compare_camus_val as compare
 from tools import run_camus_transfer as runner
 
 
@@ -138,6 +141,72 @@ class TransferTests(unittest.TestCase):
         torch.testing.assert_close(shifted[0], video[0])
         torch.testing.assert_close(shifted, labels.float().repeat(1, 8, 1, 1))
         self.assertEqual(labels[1, 1, 8, 6], 3)
+
+    def test_biplane_order_and_phase_invariance(self):
+        self.assertEqual(bp.pair_order([5,0,4,1]), [1,3,2,0])
+        for invalid in ([0,3], [2,1], [0], [0,1,0,1]):
+            with self.assertRaises(ValueError):
+                bp.pair_order(invalid)
+        masks = torch.zeros(4,2,2,48,48)
+        masks[:,:,0,6:42,8:40] = 1
+        masks[:,0,1,14:34,12:36] = 1
+        masks[:,1,1,11:37,14:34] = 1
+        ref = bp.change(masks)
+        self.assertTrue(((ref > 0) & (ref < 100)).all())
+        torch.testing.assert_close(bp.change(masks.flip(1)), ref)
+        reverse = masks.clone()
+        reverse[:,1] = masks[:,1].flip(1)
+        torch.testing.assert_close(bp.change(reverse), ref)
+        torch.testing.assert_close(bp.change(masks[:,:,[0,0]]), torch.zeros(4))
+
+    def test_validation_comparison_conserves_patients(self):
+        a = dict(length=np.array([[16,21],[17,18],[10,11],[19,25]]), poor=np.zeros((4,2),bool),
+                 dice=np.full((4,2),90.), ef=np.array([50,45,40,61]), mae=np.arange(4.),
+                 per_view=np.ones((4,2)), transfer_only=np.full(4,2.))
+        b = dict(a, mae=a['mae']+3., dice=a['dice']-.5)
+        report = compare.compare(a,b)
+        self.assertEqual(report['any_at_most_16']['mae']['n'],2)
+        self.assertEqual(report['all']['mae']['ci95'],[3.,3.])
+        self.assertEqual(report['all']['dice_pct']['delta'],-.5)
+        self.assertEqual(report['4CH']['at_most_16']['dice_pct']['n'],1)
+        self.assertEqual(report['2CH']['poor']['single_view_mae']['n'],0)
+        with self.assertRaises(ValueError):
+            compare.compare(a,dict(b, length=a['length'][::-1]))
+        with self.assertRaises(ValueError):
+            metrics.evaluate(nn.Module(), SimpleNamespace(paths=[Path('testing/fake')]), 1,
+                             native=True, validation_rows={})
+
+    def test_biplane_fit_train_only(self):
+        gt = torch.zeros(8, 2, 40, 40)
+        gt[:,0,2:38,5:35] = 1
+        for i in range(4):
+            gt[2*i:2*i+2,1,4+i:36-i,6+i:34-i] = 1
+        labels = bp.change(gt.view(-1, 2, 2, 40, 40))*.8+3
+        data = SimpleNamespace(masks=gt, labels=labels.repeat_interleave(2), side=40,
+                               paths=[Path('training')/str(i) for i in range(len(gt))])
+        np.testing.assert_allclose(bp.fit_train(data), [.8,3], atol=5e-5)
+        data.paths[1] = Path('validation/fake')
+        with self.assertRaises(ValueError):
+            bp.fit_train(data)
+
+    def test_fused_ef_reaches_both_segmentations_and_regressor(self):
+        net = nn.Module()
+        net.register_buffer('geometry', torch.tensor([.9,-4.]))
+        pred = torch.tensor([42.,51.,39.,53.], requires_grad=True)
+        z = torch.randn(8, 4, 32, 32, requires_grad=True)
+        y = torch.randint(4,(8,32,32))
+        ids = [5,0,4,1]
+        batch = ids, torch.zeros(4), None, torch.tensor([34.,63.,34.,63.]), y
+        with patch.object(cr, 'forward', return_value=(pred, z)):
+            ef = cr.losses(net, batch)[2]
+            ef.backward()
+            self.assertTrue(torch.isfinite(z.grad).all())
+            self.assertTrue((z.grad.flatten(1).norm(dim=-1)>0).all())
+            self.assertTrue((pred.grad.abs()>0).all())
+            perm = [1,3,2,0]
+            reordered = [ids[i] for i in perm], batch[1], None, batch[3][perm], y
+            with patch.object(cr, 'forward', return_value=(pred[perm], z.view(4,2,4,32,32)[perm].flatten(0,1))):
+                torch.testing.assert_close(cr.losses(net, reordered)[2], ef)
 
     def test_native_distances_and_padding(self):
         a = np.zeros((15, 17), bool)
