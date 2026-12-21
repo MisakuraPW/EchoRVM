@@ -12,7 +12,7 @@ from research_pipeline.config import safe_name
 from tools.overnight_jr import FS, HERE, Queue
 
 STUDIES = dict(t1=('EShift','EPair'), tseg=('SContrast','SWide'), t3=('Espan','Esize'))
-ARMS = dict(STUDIES, t4=('EInside','EContour'))
+ARMS = dict(STUDIES, t4=('EInside','EContour'), t5=('SFinal','SDist'))
 
 
 def verify(root, study):
@@ -64,9 +64,11 @@ if __name__=='__main__':
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--from-study', choices=STUDIES, default='t1')
     modes.add_argument('--t4-only', action='store_true')
+    modes.add_argument('--t5-only', action='store_true')
     opt = parser.parse_args()
     studies = list(STUDIES)
-    q = Extras(opt.suffix, opt.gpu, ['t4'] if opt.t4_only else studies[studies.index(opt.from_study):])
+    selected = ['t5'] if opt.t5_only else ['t4'] if opt.t4_only else studies[studies.index(opt.from_study):]
+    q = Extras(opt.suffix, opt.gpu, selected)
     if opt.check:
         print(q.preflight(), q.plan['jobs'])
     else:
