@@ -99,6 +99,29 @@ class TransferTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cr.phase_resample(x, [49, 32, 17, 10])
 
+    def test_pace_preserves_each_real_endpoint_and_excludes_padding(self):
+        lengths = [42, 32, 17, 10, 2]
+        x = torch.arange(48).view(1,48,1,1).repeat(len(lengths),1,1,1)
+        for i,n in enumerate(lengths):
+            x[i,n:] = -100
+        rng = torch.Generator().manual_seed(42)
+        state = torch.get_rng_state()
+        out = cr.vary_pace(x, lengths, rng)
+        torch.testing.assert_close(torch.get_rng_state(),state)
+        torch.testing.assert_close(out,cr.vary_pace(x,lengths,rng.manual_seed(42)))
+        self.assertFalse(torch.equal(out[0,:42],x[0,:42]))
+        for i,n in enumerate(lengths):
+            times = out[i,:,0,0]
+            self.assertEqual(times[0], 0)
+            self.assertTrue((times[n-1:] == n-1).all())
+            self.assertTrue(((times.diff() >= 0) & (times.diff() <= 2)).all())
+        with self.assertRaisesRegex(ValueError,'only available for training'):
+            cr.Cines([Path('validation/invalid')], 'cpu', pace=True)
+        with self.assertRaisesRegex(ValueError,'native'):
+            cr.Cines([Path('training/invalid')], 'cpu', 'phase32', pace=True)
+        with self.assertRaisesRegex(ValueError,'lengths'):
+            cr.vary_pace(x, [49,32,17,10,2], rng)
+
     def test_spatial_transfer_does_not_mix_times(self):
         x = torch.arange(8).float()[:,None,None].expand(8, 196, 4).reshape(1,-1,4)
         positions = cr.spatial_positions(x, 8, 14, 20)

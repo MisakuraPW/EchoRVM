@@ -29,14 +29,29 @@ def phase_resample(video, lengths, size=32):
     return torch.lerp(video[row, left], video[row, right], frac)
 
 
+def vary_pace(video, lengths, generator):
+    """Warp the interior of the observed interval without synthesizing new images."""
+    if not lengths or min(lengths) < 2 or max(lengths) > video.shape[1] or len(video) != len(lengths):
+        raise ValueError('Invalid cine lengths for pace variation')
+    last = torch.as_tensor(lengths, device=video.device)[:, None] - 1
+    t = torch.minimum(torch.arange(video.shape[1], device=video.device)[None], last)
+    rate = torch.rand((len(video), 1), device=video.device, generator=generator) * .8 - .4
+    # The continuous map has slope in [0.6, 1.4] and fixes both endpoints.
+    src = (t + rate * t * (last - t) / last).round().long()
+    return video[torch.arange(len(video), device=video.device)[:, None], src]
+
+
 class Cines:
     """The development data fit on a single GPU in fp16, without the native masks."""
-    def __init__(self, paths, device, sampling='native', regularize=False):
+    def __init__(self, paths, device, sampling='native', regularize=False, pace=False):
         if sampling not in ('native', 'phase32'):
             raise ValueError('Unsupported temporal sampling')
         self.sampling = sampling
-        if regularize and any(p.parent.name != 'training' for p in paths):
+        if (regularize or pace) and any(p.parent.name != 'training' for p in paths):
             raise ValueError('Regularization is only available for training views')
+        if pace and sampling != 'native':
+            raise ValueError('Pace variation requires native sampling')
+        self.pace_rng = torch.Generator(device=device) if pace else None
         self.regularize = regularize
         self.paths = paths
         self.lengths, self.qualities, self.first, self.stamps = [], [], [], []
@@ -92,6 +107,8 @@ class Cines:
             lengths = [32]*len(ids)
         extra = (self.frames2x[idx].float(), self.targets2x[idx]) if self.detail else ()
         if train:
+            if self.pace_rng is not None:
+                x = vary_pace(x, lengths, self.pace_rng)
             x, y, *extra = translate(x, y, *extra)
             if self.regularize:
                 x, y, *extra = augment(x, y, *extra)

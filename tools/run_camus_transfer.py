@@ -46,6 +46,8 @@ def optimizer(net):
 def train(net, opt, data, epoch, epochs, micro):
     net.train()
     torch.manual_seed(SEED+epoch)
+    if data.pace_rng is not None:
+        data.pace_rng.manual_seed(SEED+1000+epoch)
     rng = np.random.default_rng(SEED+epoch)
     if hasattr(net, 'geometry'):
         if micro % 2:
@@ -189,7 +191,7 @@ def run(args, out, ckpt):
                                       detail=args.detail)
                               for name,limit in [('training', 16 if args.smoke else None),
                                                  ('validation', 4 if args.smoke else None)]]
-    training = Cines(train_paths, 'cuda', args.sampling, regularize=args.regularize)
+    training = Cines(train_paths, 'cuda', args.sampling, regularize=args.regularize, pace=args.pace)
     validation = Cines(val_paths, 'cuda', args.sampling)
     if training.side != args.side or validation.side != args.side:
         raise ValueError('Cache resolution mismatch')
@@ -240,6 +242,10 @@ def run(args, out, ckpt):
     if args.deep_detail:
         protocol.update(arm=protocol['arm']+'_deep', deep_detail=True,
                         detail_context='Two extra skip scales at 28 and 14 on endpoint images only')
+    if args.pace:
+        protocol.update(arm=protocol['arm']+'_pace',
+                        pace='TRAIN only: nearest frame at t+c*t*(last-t)/last, c uniform [-.4,.4]; '
+                             'true length and endpoints retained; RNG seed + 1000 + epoch')
     if args.regularize:
         protocol.update(arm=protocol['arm']+'_regularized',
                         regularize='TRAIN only: 65% rotation +/-7 deg, scale 0.90..1.10 with clipping guard; '
@@ -302,6 +308,7 @@ def main():
     p.add_argument('--view-detail', action='store_true', help='Separate only the final detail projection by view')
     p.add_argument('--deep-detail', action='store_true', help='Expand the endpoint refiner to 28 and 14 pixels')
     p.add_argument('--regularize', action='store_true', help='Cine-consistent pose and gain augmentation on TRAIN')
+    p.add_argument('--pace', action='store_true', help='Vary the interior frame cadence on TRAIN only')
     p.add_argument('--align-tail', action='store_true', help='Use real left context in the incomplete final block')
     p.add_argument('--single-view', action='store_true', help='Also train a same-view EF estimate when the other view is absent')
     p.add_argument('--wall', action='store_true', help='Balance training errors on LV and LV+MYO boundaries')
@@ -315,6 +322,8 @@ def main():
         p.error('--view-detail and --deep-detail require --detail')
     if args.align_tail and args.sampling != 'native':
         p.error('--align-tail is only defined for native sampling')
+    if args.pace and args.sampling != 'native':
+        p.error('--pace requires --sampling native')
     if args.single_view and not args.biplane:
         p.error('--single-view requires --biplane')
     if args.transverse and not args.biplane:
