@@ -245,11 +245,31 @@ def forward(net, x, lengths):
     return pred, torch.cat((logits[:, :1], lv[:, None], logits[:, 2:]), 1)
 
 
-def seg_loss(z, y):
+def wall_boundaries(z, y):
+    """Balance LV and LV+MYO interfaces in a narrow band on the training target."""
+    # Keep a comparable band on the coarse and detail canvases.
+    radius = max(1, round(z.shape[-1]/112))
+    inner = y == 1
+    target = torch.stack((inner, inner | (y == 2)), 1).float()
+    def dilate(mask):
+        return F.max_pool2d(mask, 2*radius+1, stride=1, padding=radius)
+    band = dilate(target) + dilate(-target)
+    margin = torch.stack((z[:,1] - torch.logsumexp(z[:,[0,2,3]],1),
+                          z[:,1:3].logsumexp(1) - z[:,[0,3]].logsumexp(1)), 1)
+    errors = F.binary_cross_entropy_with_logits(margin, target, reduction='none')
+    count = band.sum((2,3))
+    valid = count > 0
+    return ((errors*band).sum((2,3))/count.clamp_min(1)).sum()/valid.sum().clamp_min(1)
+
+
+def seg_loss(z, y, wall=False):
     target = (y[:, None] == torch.arange(1, 4, device=y.device)[None, :, None, None]).float()
     prob = z.softmax(1)[:, 1:]
     dice = (2*(target*prob).sum((2,3)) + 1)/((target+prob).sum((2,3))+1)
-    return 1-dice.mean() + .3*F.cross_entropy(z, y.long())
+    ce = F.cross_entropy(z, y.long())
+    if wall:
+        ce = .75*ce + .25*wall_boundaries(z,y)
+    return 1-dice.mean() + .3*ce
 
 
 def losses(net, batch):
@@ -269,9 +289,10 @@ def losses(net, batch):
             mono = .5*(pred[order] + single_view(paired, net.mono_fit, views))
             ef = .5*ef + .5*F.smooth_l1_loss(mono, labels[order], beta=2.)
         ef = .5*ef + .5*F.smooth_l1_loss(fused, labels[order][::2], beta=2.)
-    seg = seg_loss(coarse, y)
+    wall = getattr(net, 'wall', False)
+    seg = seg_loss(coarse, y, wall)
     if extra:
-        seg = .25*seg + .75*seg_loss(z, extra[1])
+        seg = .25*seg + .75*seg_loss(z, extra[1], wall)
     return torch.stack((seg + ef/20, seg, ef))
 
 

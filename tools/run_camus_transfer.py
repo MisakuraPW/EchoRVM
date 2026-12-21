@@ -197,6 +197,7 @@ def run(args, out, ckpt):
     mono_fit = [list(fit_train(training, view=i)) for i in (0, 1)] if args.single_view else None
     net = model(args.source, 'cuda', side=args.side, geometry=geometry, detail=args.detail,
                 align_tail=args.align_tail, mono_fit=mono_fit)
+    net.wall = args.wall
     files = [Path(__file__), ROOT/'research_pipeline/camus_biplane.py', ROOT/'research_pipeline/camus_detail.py',
              ROOT/'research_pipeline/camus_augment.py']
     files += sorted((ROOT/'research_pipeline').glob('camus_transfer*.py'))
@@ -243,6 +244,11 @@ def run(args, out, ckpt):
                                     'mean_views always denotes the mean of the two raw regressors',
                         loss='seg + (0.25 direct + 0.25 single-view fusion + 0.5 joint_biplane) / 20; '
                              'smoothL1 beta=2; primary biplane calculation unchanged')
+    if args.wall:
+        protocol.update(arm=protocol['arm']+'_wall',
+                        wall='TRAIN only; replace 25% of the CE term on each canvas with '
+                             'mean binary CE in LV and LV+MYO edge bands, radius round(side/112); '
+                             'no change to predictions or evaluation')
     if (out/'protocol.json').exists() and read(out/'protocol.json') != protocol:
         raise ValueError('Existing run differs; use a new tag')
     write_json(out/'protocol.json', protocol)
@@ -284,6 +290,7 @@ def main():
     p.add_argument('--regularize', action='store_true', help='Cine-consistent pose and gain augmentation on TRAIN')
     p.add_argument('--align-tail', action='store_true', help='Use real left context in the incomplete final block')
     p.add_argument('--single-view', action='store_true', help='Also train a same-view EF estimate when the other view is absent')
+    p.add_argument('--wall', action='store_true', help='Balance training errors on LV and LV+MYO boundaries')
     p.add_argument('--smoke', action='store_true', help='Development subset; never read TEST images or labels')
     args = p.parse_args()
     if not re.fullmatch('[a-zA-Z0-9_-]+', args.tag):

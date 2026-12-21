@@ -146,6 +146,24 @@ class TransferTests(unittest.TestCase):
         logits = torch.nn.functional.one_hot(torch.as_tensor(gt).long(),4).movedim(-1,1).float()
         np.testing.assert_array_equal(metrics.native_masks(logits, (173,237), 2), src)
 
+    def test_myocardial_boundary_loss_is_local_and_finite(self):
+        gt = torch.zeros(2,32,32,dtype=torch.long)
+        gt[0,5:27,5:27] = 2
+        gt[0,10:22,10:22] = 1
+        gt[0,28:31,:3] = 3
+        z = torch.zeros(2,4,32,32,requires_grad=True)
+        loss = cr.wall_boundaries(z,gt)
+        loss.backward()
+        self.assertTrue(torch.isfinite(z.grad).all())
+        self.assertGreater(float(z.grad[0,:,4:6,16].abs().sum()),0.)
+        self.assertGreater(float(z.grad[0,:,9:11,16].abs().sum()),0.)
+        self.assertFalse(z.grad[1].any() or z.grad[0,:,16,16].any() or z.grad[0,:,29,1].any())
+        good = torch.nn.functional.one_hot(gt,4).movedim(-1,1).float()*10
+        self.assertLess(cr.wall_boundaries(good,gt).item(), .001)
+        self.assertGreater(cr.wall_boundaries(good[:,[0,2,1,3]],gt).item(),loss.item())
+        self.assertEqual(cr.wall_boundaries(z,gt*0).item(),0.)
+        torch.testing.assert_close(cr.seg_loss(good,gt,False),cr.seg_loss(good,gt))
+
     def test_regularization_cine_consistency_and_crop_guard(self):
         y = torch.zeros(3, 2, 32, 32, dtype=torch.uint8)
         y[:, :, 8:20, 10:22] = 1
