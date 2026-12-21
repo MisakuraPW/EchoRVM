@@ -66,9 +66,53 @@ def native_masks(logits, shape, scale=1):
     return F.interpolate(crop, size=shape, mode='bilinear', align_corners=False).argmax(1).numpy()
 
 
+def quality_summary(qualities, first, rows, labels, per_view, estimate):
+    """Stratify already-computed outputs. No labels or quality metadata enter inference."""
+    grades = ('Good', 'Medium', 'Poor')
+    quality = np.asarray([grades.index(str(q).strip().title()) for q in qualities]).reshape(-1, 2)
+    n = len(labels)
+    if (len(rows) != 4*n or len(first) != 2*n or quality.shape != (n, 2)
+            or per_view.shape != (n, 2) or len(estimate) != n):
+        raise ValueError('Incomplete quality panel')
+    patient = np.arange(n)
+    view_ids = np.arange(2*n)
+    panels = {
+        '2CH':(quality[:,0], patient, view_ids[::2], per_view[:,0]),
+        '4CH':(quality[:,1], patient, view_ids[1::2], per_view[:,1]),
+        'paired_worst':(quality.max(1), patient, None, estimate),
+        'views_pooled':(quality.flatten(), view_ids//2, view_ids, None),
+    }
+    result = []
+    for scope,(values, people, views, prediction) in panels.items():
+        masks = {name:values==k for k,name in enumerate(grades)}
+        masks.update({'Good+Medium':values<=1, 'All':values>=0})
+        for grade, mask in masks.items():
+            chosen = views[mask] if views is not None else view_ids[mask.repeat(2)]
+            entry = dict(scope=scope, quality=grade, patients=len(np.unique(people[mask])),
+                         views=len(chosen), frames=len(chosen)*2)
+            if len(chosen):
+                if prediction is not None:
+                    ef = regression(labels[mask], prediction[mask])
+                    entry.update(EF_MAE=ef['mae'], EF_RMSE=ef['rmse'], EF_bias=ef['bias'],
+                                 EF_r=ef['pearson'], EF_R2=ef['r2'])
+                ed = [rows[2*i+(0 if first[i] else 1)] for i in chosen]
+                es = [rows[2*i+(1 if first[i] else 0)] for i in chosen]
+                seg = summarize(ed+es, True)
+                macro = seg['macro']
+                entry.update(mDice=macro['dice_pct'], mIoU=macro['iou_pct'],
+                             HD95_mm=macro.get('hd95_mm'), ASSD_mm=macro.get('assd_mm'),
+                             ED=summarize(ed)['macro']['dice_pct'], ES=summarize(es)['macro']['dice_pct'],
+                             **{c:seg[c]['dice_pct'] for c in CLASSES},
+                             empty_surfaces=sum(seg[c]['empty_surface'] for c in CLASSES))
+            result.append(entry)
+    return result
+
+
 @torch.inference_mode()
-def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_fit=None):
+def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_fit=None, quality=False):
     net.eval()
+    if quality and not native:
+        raise ValueError('Quality analysis requires original image coordinates')
     if validation_rows is not None and (not native or any(
             p.parent.name != 'validation' for p in data.paths)):
         raise ValueError('Only native VAL replay supports case-level comparisons')
@@ -145,12 +189,17 @@ def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_
                 for key in ('all', phase, VIEWS[i % 2]):
                     groups[key].append(row)
         result['native'] = {k:summarize(v, True) for k,v in groups.items()}
+        if quality:
+            result['quality'] = quality_summary(data.qualities, data.first, groups['all'], labels,
+                                                per_view, estimate)
         if validation_rows is not None:
-            dice = np.array([[v[2] for v in row] for row in groups['all']]).mean(1)
+            structures = np.array([[v[2] for v in row] for row in groups['all']])
+            dice = structures.mean(1)
             validation_rows.update(
                 length=np.array(data.lengths).reshape(-1, 2), ef=labels,
                 mae=abs(estimate-labels), dice=dice.reshape(-1, 2, 2).mean(2)*100,
                 per_view=abs(per_view-labels[:, None]),
+                structures=structures.reshape(-1,2,2,3).mean((1,2))*100,
                 poor=np.array([q.lower() == 'poor' for q in data.qualities]).reshape(-1, 2))
             if hasattr(net, 'mono_fit'):
                 validation_rows.update(single_predictions=per_view,

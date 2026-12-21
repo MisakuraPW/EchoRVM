@@ -86,7 +86,7 @@ def select(runs):
             raise ValueError('Use distinct non-empty arm names')
         results[name] = dict(model=lock['sha256'], protocol=lock['protocol'],
                              epoch=lock['epoch'], trained=len(history),
-                             mean_s=sum(float(r['seconds']) for r in history)/len(history),
+                             mean_s=math.fsum(float(r['seconds']) for r in history)/len(history),
                              val_hash=sha(folder/'validation.json'), val=valrow,
                              **decision(ref,valrow))
     if len(hashes)!=1:
@@ -128,7 +128,7 @@ def differences(name, groups):
     for group in ('all', 'any_at_most_16', 'both_over_16', 'any_tail_1_to_4', 'no_tail_1_to_4'):
         if group not in groups:
             continue
-        for key in ('mae', 'dice_pct', 'same_formula_without_joint_training'):
+        for key in ('mae', 'dice_pct', 'same_formula_without_joint_training', 'LV', 'MYO', 'LA'):
             if key in groups[group]:
                 yield record('paired views', group, key, groups[group][key])
     for view in ('2CH', '4CH'):
@@ -186,8 +186,7 @@ def report(out, runs, lock, files):
             raise ValueError('Incompatible paired replay')
         for arm in pack['arms'].values():
             paired[arm['sha256']] = arm['paired']
-        if 'additional' in pack:
-            item = pack['additional']
+        for item in pack.get('contrasts', []) + ([pack['additional']] if 'additional' in pack else []):
             ref, target = [by_hash[pack['arms'][item[k]]['sha256']] for k in ('baseline','candidate')]
             relative.extend(differences(f'{target} vs {ref}', item['paired']))
     rows, details, changes = [], [], []

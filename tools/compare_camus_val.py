@@ -10,7 +10,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.run_camus_transfer import OUT, SOURCE, T6_HASH, read, restore
-from research_pipeline.camus_transfer_data import DATA, patients, prepare
+from research_pipeline.camus_transfer_data import CLASSES, DATA, patients, prepare
 from research_pipeline.camus_biplane import single_view
 from research_pipeline.camus_transfer import Cines, forward, model
 from research_pipeline.camus_transfer_metrics import evaluate
@@ -46,6 +46,9 @@ def compare(a, b):
                      any_poor=int(a['poor'][use].any(1).sum()))
         if 'transfer_only' in a:
             entry['same_formula_without_joint_training'] = paired(a['transfer_only'],b['mae'],use)
+        if 'structures' in a:
+            for c, label in enumerate(CLASSES):
+                entry[label] = paired(a['structures'][:,c], b['structures'][:,c], use)
         result[name] = entry
     for i, view in enumerate(('2CH','4CH')):
         length = a['length'][:,i]
@@ -99,7 +102,7 @@ def replay(args, tag, reference_fit=None):
                 align_tail=protocol.get('align_tail', False), mono_fit=protocol.get('mono_fit'))
     lock = restore(net, args.output/'ckpt'/tag, out, protocol)
     rows = {}
-    metrics = evaluate(net, data, read(out/'runtime.json')['micro'], native=True,
+    metrics = evaluate(net, data, read(out/'runtime.json')['micro'], native=True, quality=True,
                        validation_rows=rows, reference_fit=reference_fit)
     if hasattr(net, 'mono_fit'):
         rows['standalone'] = isolated_four_chamber(net, data, rows)
@@ -110,7 +113,7 @@ def replay(args, tag, reference_fit=None):
         if not math.isclose(actual,expected,abs_tol=1.e-4):
             raise RuntimeError(f'VAL replay mismatch {actual} vs {expected}')
     print(f'{tag} VAL replay passed: {lock["epoch"]}', flush=True)
-    return rows, lock['sha256']
+    return rows, lock['sha256'], metrics['quality']
 
 
 def main():
@@ -121,16 +124,17 @@ def main():
     p.add_argument('--source', type=Path, default=SOURCE)
     p.add_argument('--output', type=Path, default=OUT)
     p.add_argument('--name', required=True)
-    p.add_argument('--paired-control', nargs=2, metavar=('CONTROL','CANDIDATE'),
-                   help='Compare two already replayed candidates without an additional model pass')
+    p.add_argument('--paired-control', nargs='+', metavar='TAG',
+                   help='First candidate is the reference for the other named candidates')
     args = p.parse_args()
     if not all(re.fullmatch('[A-Za-z0-9_-]+', v) for v in (args.name, args.baseline, *args.candidate)):
         p.error('Invalid tag')
     if file_hash(args.source) != T6_HASH:
         raise ValueError('Source mismatch')
-    if args.paired_control and (len(set(args.paired_control)) != 2 or
+    if args.paired_control and (len(args.paired_control)<2 or
+                                len(set(args.paired_control)) != len(args.paired_control) or
                                 not set(args.paired_control).issubset(args.candidate)):
-        raise ValueError('Paired control must identify two different candidates')
+        raise ValueError('Paired control must identify distinct candidates')
     torch.set_num_threads(2)
     torch.backends.cuda.matmul.allow_tf32 = True
     dest = args.output/'comparisons'/f'{args.name}.json'
@@ -140,24 +144,25 @@ def main():
     side = configs[args.baseline].get('side',112)
     fits = {tuple(c['geometry_fit']) for c in configs.values() if c.get('side',112)==side and c.get('geometry_fit')}
     ref = next(iter(fits)) if len(fits)==1 else None
-    baseline, sha = replay(args, args.baseline, ref)
+    baseline, sha, quality = replay(args, args.baseline, ref)
     report = dict(baseline=args.baseline, sha256=sha, split='validation', counts='patients',
-                  bootstrap='5000 paired patient resamples; descriptive after model selection', arms={})
+                  bootstrap='5000 paired patient resamples; descriptive after model selection', arms={},
+                  quality=quality)
     retained = {}
     for tag in args.candidate:
-        rows, candidate_sha = replay(args, tag)
+        rows, candidate_sha, quality = replay(args, tag)
         control = baseline
         if configs[tag].get('side',112) != side or tuple(configs[tag].get('geometry_fit',[])) != ref:
             control = {k:v for k,v in baseline.items() if k != 'transfer_only'}
-        report['arms'][tag] = dict(sha256=candidate_sha, paired=compare(control,rows))
+        report['arms'][tag] = dict(sha256=candidate_sha, paired=compare(control,rows),quality=quality)
         if 'standalone' in rows:
             report['arms'][tag]['standalone_4CH'] = rows['standalone']
         if args.paired_control and tag in args.paired_control:
             retained[tag] = rows
     if args.paired_control:
-        source, target = args.paired_control
-        report['additional'] = dict(baseline=source, candidate=target,
-                                    paired=compare(retained[source],retained[target]))
+        source, *others = args.paired_control
+        report['contrasts'] = [dict(baseline=source, candidate=target,
+                                    paired=compare(retained[source],retained[target])) for target in others]
     write_json(dest,report)
     print(dest,file_hash(dest),flush=True)
 

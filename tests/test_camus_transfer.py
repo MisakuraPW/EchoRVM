@@ -17,6 +17,7 @@ from research_pipeline import camus_transfer_metrics as metrics
 from research_pipeline.ar_jf import Refiner
 from tests.test_ar_jm import Backbone
 from tools import compare_camus_val as compare
+from tools import eval_camus_quality as quality
 from tools import report_camus_transfer as summary
 from tools import run_camus_transfer as runner
 
@@ -406,6 +407,52 @@ class TransferTests(unittest.TestCase):
         stats['ES']['frames'] = 99
         with self.assertRaises(ValueError):
             list(summary.structures('small','VAL',{'native':stats}))
+
+    def test_quality_patient_and_acquisition_denominators(self):
+        q = ['Good','Poor','Medium','Good','Good','Good']
+        first = [True, False, True, False, False, True]
+        labels = np.array([40.,55.,30.])
+        per = np.array([[42.,43.],[49.,54.],[36.,30.]])
+        pred = per.mean(1)
+        y = np.arange(16).reshape(4,4)%4
+        rows = [metrics.measures(y if i%3 else np.roll(y,1,1), y, np.ones(2)) for i in range(12)]
+        byq = metrics.quality_summary(q, first, rows, labels, per, pred)
+        idx = {(r['scope'],r['quality']):r for r in byq}
+        self.assertEqual(idx['paired_worst','Poor']['patients'],1)
+        self.assertEqual(idx['paired_worst','Poor']['frames'],4)
+        self.assertEqual(idx['paired_worst','Poor']['EF_MAE'],2.5)
+        self.assertEqual(idx['4CH','Poor']['EF_MAE'],3.)
+        self.assertEqual(idx['4CH','Poor']['ED'],0.)
+        self.assertEqual(idx['4CH','Poor']['ES'],100.)
+        self.assertEqual(idx['views_pooled','Good']['patients'],3)
+        self.assertEqual(idx['views_pooled','Good']['views'],4)
+        self.assertNotIn('EF_MAE',idx['views_pooled','Good'])
+        self.assertEqual(idx['2CH','Poor']['patients'],0)
+        self.assertNotIn('mDice',idx['2CH','Poor'])
+        ef = {'2CH':metrics.regression(labels,per[:,0]),'4CH':metrics.regression(labels,per[:,1]),
+              'mean_views':metrics.regression(labels,pred),
+              'both_good_or_medium':metrics.regression(labels[1:],pred[1:]),
+              'any_poor':metrics.regression(labels[:1],pred[:1])}
+        native = {'all':metrics.summarize(rows,True)}
+        for i, view in enumerate(('2CH','4CH')):
+            native[view] = metrics.summarize([r for j,r in enumerate(rows) if j//2%2==i],True)
+        scores = dict(native=native,ef_pp=ef,patients=3)
+        quality.validate(byq,scores)
+        idx['4CH','Poor']['EF_MAE'] = 0.
+        with self.assertRaisesRegex(ValueError,'Quality replay mismatch'):
+            quality.validate(byq,scores)
+        with self.assertRaises(ValueError):
+            metrics.quality_summary(['unknown']+q[1:],first,rows,labels,per,pred)
+
+    def test_quality_report_refuses_an_unmatched_locked_candidate(self):
+        pair = dict(split='validation',baseline='ref',sha256='abcd',arms={})
+        selection = dict(arms={'a':dict(model='abcd')},selected='a')
+        with patch.object(quality,'select',return_value={}), patch.object(quality,'replay_test') as test:
+            with self.assertRaises(ValueError):
+                quality.resolve(Path('.'),selection,pair)
+            test.assert_not_called()
+        with self.assertRaises(ValueError):
+            quality.resolve(Path('.'),selection,dict(pair,split='testing'))
 
     def test_cross_arm_summary_requires_preexisting_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
