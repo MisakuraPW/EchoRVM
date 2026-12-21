@@ -282,6 +282,40 @@ class TransferTests(unittest.TestCase):
             cr.from_protocol('t6','cpu',dict(detail=True,deep_detail=True,token_detail=True))
             self.assertTrue(build.call_args.kwargs['token_detail'])
 
+    def test_area_targets_match_native_occupancy_and_stay_train_only(self):
+        mask = np.zeros((2,448,448), np.uint8)
+        mask[0,0,0] = 1
+        mask[0,1,0:2] = 2
+        mask[1,:,::2] = 3
+        fractions = cr.fractional_targets(mask)
+        self.assertEqual(fractions.shape,(2,3,224,224))
+        np.testing.assert_allclose(fractions[0,:,0,0], [.25,.50,0.])
+        np.testing.assert_allclose(fractions[1,2], .50)
+        with self.assertRaises(ValueError):
+            cr.Cines([Path('validation/bad')],'cpu',area_targets=True)
+        with self.assertRaises(ValueError):
+            cr.Cines([Path('training/bad')],'cpu',area_targets=True,regularize=True)
+
+    def test_area_translation_and_detail_loss(self):
+        low = torch.zeros(2,2,8,8,dtype=torch.uint8)
+        low[0,:,2:5,2:5] = 2
+        low[1,:,7,:] = 1
+        high = low.repeat_interleave(2,2).repeat_interleave(2,3)
+        fg = (high[:,:,None] == torch.arange(1,4)[None,None,:,None,None]).half()
+        with patch.object(torch, 'randint', return_value=torch.ones(2,2,dtype=torch.long)):
+            _, _, _, labels, targets = cr.translate(low.float(),low,high.float(),high,fg)
+        torch.testing.assert_close(targets[0],fg[0].roll((2,2),(-2,-1)))
+        torch.testing.assert_close(targets[1],fg[1])
+        z = torch.randn(4,4,16,16,requires_grad=True)
+        hard = cr.seg_loss(z,labels.flatten(0,1))
+        target = targets.flatten(0,1)
+        torch.testing.assert_close(cr.seg_loss(z,target),hard)
+        cr.seg_loss(z,target*.5).backward()
+        self.assertTrue(torch.isfinite(z.grad).all())
+        self.assertGreater(float(z.grad.norm()),0.)
+        with self.assertRaises(ValueError):
+            cr.seg_loss(z,target,wall=True)
+
     def test_detail_original_grid_letterbox(self):
         # Odd letterbox width must be scaled, not recomputed and rounded a second time.
         src = np.zeros((2,173,237), np.uint8)

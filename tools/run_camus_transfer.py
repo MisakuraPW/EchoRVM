@@ -191,7 +191,8 @@ def run(args, out, ckpt):
                                       detail=args.detail)
                               for name,limit in [('training', 16 if args.smoke else None),
                                                  ('validation', 4 if args.smoke else None)]]
-    training = Cines(train_paths, 'cuda', args.sampling, regularize=args.regularize, pace=args.pace)
+    training = Cines(train_paths, 'cuda', args.sampling, regularize=args.regularize, pace=args.pace,
+                     area_targets=args.area_targets)
     validation = Cines(val_paths, 'cuda', args.sampling)
     if training.side != args.side or validation.side != args.side:
         raise ValueError('Cache resolution mismatch')
@@ -255,6 +256,10 @@ def run(args, out, ckpt):
         protocol.update(arm=protocol['arm']+'_token', token_detail=True,
                         lateral='Endpoint features used by coarse mask decoder, normalized and projected '
                                 'by a zero-initialized linear map onto the aligned 14x14 detail grid')
+    if args.area_targets:
+        protocol.update(arm=protocol['arm']+'_area', area_targets=True,
+                        occupancy='TRAIN only: native one-hot masks resized by INTER_AREA to 224; '
+                                  'fractional targets for detail Dice and CE, coarse masks unchanged')
     if args.pace:
         protocol.update(arm=protocol['arm']+'_pace',
                         pace='TRAIN only: nearest frame at t+c*t*(last-t)/last, c uniform [-.4,.4]; '
@@ -335,6 +340,7 @@ def main():
     p.add_argument('--deep-detail', action='store_true', help='Expand the endpoint refiner to 28 and 14 pixels')
     p.add_argument('--motion-detail', action='store_true', help='Condition detail on motion within the observed clip')
     p.add_argument('--token-detail', action='store_true', help='Feed each endpoint patch grid to the deep detail head')
+    p.add_argument('--area-targets', action='store_true', help='Use TRAIN class occupancy for the 224 detail loss')
     p.add_argument('--regularize', action='store_true', help='Cine-consistent pose and gain augmentation on TRAIN')
     p.add_argument('--pace', action='store_true', help='Vary the interior frame cadence on TRAIN only')
     p.add_argument('--align-tail', action='store_true', help='Use real left context in the incomplete final block')
@@ -358,6 +364,8 @@ def main():
         p.error('--motion-detail requires --detail and --align-tail')
     if args.token_detail and not (args.detail and args.deep_detail):
         p.error('--token-detail requires --detail and --deep-detail')
+    if args.area_targets and (not args.detail or args.regularize or args.wall):
+        p.error('--area-targets requires --detail without --regularize or --wall')
     if args.align_tail and args.sampling != 'native':
         p.error('--align-tail is only defined for native sampling')
     if args.pace and args.sampling != 'native':

@@ -41,13 +41,24 @@ def vary_pace(video, lengths, generator):
     return video[torch.arange(len(video), device=video.device)[:, None], src]
 
 
+def fractional_targets(native):
+    """Rasterize foreground channels independently in the image's letterbox."""
+    if native.ndim != 3 or len(native) != 2:
+        raise ValueError('Expected two native masks')
+    fg = native[:, None] == np.arange(1, 4)[None, :, None, None]
+    channels = fg.reshape(-1, *native.shape[-2:]).astype(np.float32)
+    return resize(channels, scale=2).reshape(2, 3, 224, 224).astype(np.float16)
+
+
 class Cines:
     """The development data fit on a single GPU in fp16, without the native masks."""
-    def __init__(self, paths, device, sampling='native', regularize=False, pace=False):
+    def __init__(self, paths, device, sampling='native', regularize=False, pace=False, area_targets=False):
         if sampling not in ('native', 'phase32'):
             raise ValueError('Unsupported temporal sampling')
         self.sampling = sampling
-        if (regularize or pace) and any(p.parent.name != 'training' for p in paths):
+        if area_targets and regularize:
+            raise ValueError('Area targets require integer translations only')
+        if (regularize or pace or area_targets) and any(p.parent.name != 'training' for p in paths):
             raise ValueError('Regularization is only available for training views')
         if pace and sampling != 'native':
             raise ValueError('Pace variation requires native sampling')
@@ -56,7 +67,7 @@ class Cines:
         self.paths = paths
         self.lengths, self.qualities, self.first, self.stamps = [], [], [], []
         videos, masks, labels, selection = [], [], [], []
-        frames2x, targets2x = [], []
+        frames2x, targets2x, fractions = [], [], []
         for i, path in enumerate(paths):
             with np.load(path, allow_pickle=False) as d:
                 view = VIEWS[i % 2]
@@ -64,6 +75,10 @@ class Cines:
                     raise ValueError('Missing or misordered CAMUS view')
                 videos.append(d['video'])
                 masks.append(d['masks'])
+                if area_targets:
+                    if 'end_targets' not in d.files or videos[-1].shape[-1] != 112:
+                        raise ValueError('Area targets require the 224 detail cache')
+                    fractions.append(fractional_targets(d['native']))
                 if 'end_images' in d.files:
                     frames2x.append(d['end_images'])
                     targets2x.append(d['end_targets'])
@@ -82,6 +97,7 @@ class Cines:
         self.masks = torch.as_tensor(np.stack(masks), device=device)
         self.side = self.masks.shape[-1]
         self.detail = bool(frames2x)
+        self.fractions = torch.as_tensor(np.stack(fractions), device=device) if area_targets else None
         if self.detail:
             if len(frames2x) != len(paths):
                 raise ValueError('Incomplete detail cache')
@@ -107,6 +123,8 @@ class Cines:
             lengths = [32]*len(ids)
         extra = (self.frames2x[idx].float(), self.targets2x[idx]) if self.detail else ()
         if train:
+            if self.fractions is not None:
+                extra += (self.fractions[idx],)
             if self.pace_rng is not None:
                 x = vary_pace(x, lengths, self.pace_rng)
             x, y, *extra = translate(x, y, *extra)
@@ -127,7 +145,7 @@ def _move(t, offset):
     return (flat * valid[:,None]).view_as(t)
 
 
-def translate(x, y, images=None, targets=None):
+def translate(x, y, images=None, targets=None, fractions=None):
     """One integer translation per cine. Reject moves truncating any annotated foreground."""
     offset = torch.randint(-4, 4, (len(x), 2), device=x.device)
     a = _move(y, offset)
@@ -137,6 +155,10 @@ def translate(x, y, images=None, targets=None):
         b = _move(targets, 2*offset)
         ok &= ((b > 0).sum((1,2,3)) == (targets > 0).sum((1,2,3)))[:,None,None,None]
         extra = torch.where(ok, _move(images, 2*offset), images), torch.where(ok, b, targets)
+        if fractions is not None:
+            channels = fractions.flatten(1, 2)
+            shifted = torch.where(ok, _move(channels, 2*offset), channels)
+            extra += (shifted.view_as(fractions),)
     return torch.where(ok, _move(x, offset), x), torch.where(ok, a, y), *extra
 
 
@@ -328,10 +350,19 @@ def wall_boundaries(z, y):
 
 
 def seg_loss(z, y, wall=False):
-    target = (y[:, None] == torch.arange(1, 4, device=y.device)[None, :, None, None]).float()
+    if y.ndim == 4:
+        if wall or y.shape != z[:, 1:].shape:
+            raise ValueError('Expected three occupancy channels and no wall loss')
+        # FP16 storage can put the three fractions slightly above one.
+        target = y.float().clamp_min(0)
+        target = target / target.sum(1, keepdim=True).clamp_min(1)
+        background = (1 - target.sum(1, keepdim=True)).clamp_min(0)
+        ce = F.cross_entropy(z, torch.cat((background, target), dim=1))
+    else:
+        target = (y[:, None] == torch.arange(1, 4, device=y.device)[None, :, None, None]).float()
+        ce = F.cross_entropy(z, y.long())
     prob = z.softmax(1)[:, 1:]
     dice = (2*(target*prob).sum((2,3)) + 1)/((target+prob).sum((2,3))+1)
-    ce = F.cross_entropy(z, y.long())
     if wall:
         ce = .75*ce + .25*wall_boundaries(z,y)
     return 1-dice.mean() + .3*ce
@@ -356,7 +387,7 @@ def losses(net, batch):
     wall = getattr(net, 'wall', False)
     seg = seg_loss(coarse, y, wall)
     if extra:
-        seg = .25*seg + .75*seg_loss(z, extra[1], wall)
+        seg = .25*seg + .75*seg_loss(z, extra[-1], wall)
     total = seg + ef/20
     if getattr(net, 'contraction', False):
         # Both endpoints are adjacent within a view, even after sorting by cine length.
