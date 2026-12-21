@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 from research_pipeline.artifacts import (digest, export_results, file_hash, mark_done,
                                          run_lock, verify_done, write_json)
 from research_pipeline.camus_biplane import centered_view_targets, fit_train
-from research_pipeline.camus_transfer import Cines, losses, model, probe
+from research_pipeline.camus_transfer import Cines, losses, model, probe, varied_lengths
 from research_pipeline.camus_transfer_data import DATA, prepare, patients
 from research_pipeline.camus_transfer_metrics import evaluate
 from utils.checkpoint import atomic_torch_save
@@ -48,6 +48,8 @@ def train(net, opt, data, epoch, epochs, micro, seed=SEED):
     torch.manual_seed(seed+epoch)
     if data.pace_rng is not None:
         data.pace_rng.manual_seed(seed+1000+epoch)
+    if data.durations is not None:
+        data.durations = varied_lengths(data.lengths,seed+2000+epoch)
     rng = np.random.default_rng(seed+epoch)
     if hasattr(net, 'geometry'):
         if micro % 2:
@@ -140,6 +142,10 @@ def fit(args, net, train_set, val, ckpt, out, protocol):
         row = dict(epoch=epoch, loss=total, seg_loss=seg, ef_smooth_l1=ef, lr=lr, score=score,
                    mae=mae, seconds=time.monotonic()-start,
                    **{c:dice[c]['dice_pct'] for c in ('macro','LV','MYO','LA')})
+        if train_set.durations is not None:
+            clips = [(n+15)//16 for n in train_set.durations]
+            row.update(encoded_clips=sum(clips), duration_changes=sum(
+                c != (n+15)//16 for c,n in zip(clips,train_set.lengths)))
         history.append(row)
         old = best
         if not best or score < best['score']:
@@ -192,7 +198,7 @@ def run(args, out, ckpt):
                               for name,limit in [('training', 16 if args.smoke else None),
                                                  ('validation', 4 if args.smoke else None)]]
     training = Cines(train_paths, 'cuda', args.sampling, regularize=args.regularize, pace=args.pace,
-                     area_targets=args.area_targets)
+                     area_targets=args.area_targets, duration=args.duration)
     validation = Cines(val_paths, 'cuda', args.sampling)
     if training.side != args.side or validation.side != args.side:
         raise ValueError('Cache resolution mismatch')
@@ -203,7 +209,7 @@ def run(args, out, ckpt):
     net = model(args.source, 'cuda', side=args.side, geometry=geometry, detail=args.detail,
                 align_tail=args.align_tail, mono_fit=mono_fit, view_detail=args.view_detail,
                 deep_detail=args.deep_detail, transverse=args.transverse, motion_detail=args.motion_detail,
-                token_detail=args.token_detail)
+                token_detail=args.token_detail, plane_context=args.plane_context)
     net.wall = args.wall
     net.balance_backbone = args.balance_backbone
     net.contraction = args.contraction
@@ -276,6 +282,15 @@ def run(args, out, ckpt):
         protocol.update(arm=protocol['arm']+'_pace',
                         pace='TRAIN only: nearest frame at t+c*t*(last-t)/last, c uniform [-.4,.4]; '
                              'true length and endpoints retained; RNG seed + 1000 + epoch')
+    if args.duration:
+        protocol.update(arm=protocol['arm']+'_duration', duration=True,
+                        pace='TRAIN only: intervals rounded after U[0.8,1.2] scaling (seed+2000+epoch); '
+                             'map t+c*t*(last-t)/last to original interval, c uniform [-.4,.4] '
+                             '(seed+1000+epoch); nearest real frame, both ends fixed. Native evaluation.')
+    if args.plane_context:
+        protocol.update(arm=protocol['arm']+'_plane_context', plane_context=True,
+                        detail_output='Separate 1x1 exits and a signed per-channel affine at 14x14, '
+                                      'zero initialized, 2CH negative and 4CH positive.')
     if args.regularize:
         protocol.update(arm=protocol['arm']+'_regularized',
                         regularize='TRAIN only: 65% rotation +/-7 deg, scale 0.90..1.10 with clipping guard; '
@@ -352,11 +367,13 @@ def main():
     p.add_argument('--detail', action='store_true', help='Refine segmentation on aligned 224-pixel images')
     p.add_argument('--view-detail', action='store_true', help='Separate only the final detail projection by view')
     p.add_argument('--deep-detail', action='store_true', help='Expand the endpoint refiner to 28 and 14 pixels')
+    p.add_argument('--plane-context', action='store_true', help='Condition the shared contour context on the view')
     p.add_argument('--motion-detail', action='store_true', help='Condition detail on motion within the observed clip')
     p.add_argument('--token-detail', action='store_true', help='Feed each endpoint patch grid to the deep detail head')
     p.add_argument('--area-targets', action='store_true', help='Use TRAIN class occupancy for the 224 detail loss')
     p.add_argument('--regularize', action='store_true', help='Cine-consistent pose and gain augmentation on TRAIN')
     p.add_argument('--pace', action='store_true', help='Vary the interior frame cadence on TRAIN only')
+    p.add_argument('--duration', action='store_true', help='Also vary the number of sampled intervals on TRAIN')
     p.add_argument('--align-tail', action='store_true', help='Use real left context in the incomplete final block')
     p.add_argument('--single-view', action='store_true', help='Also train a same-view EF estimate when the other view is absent')
     p.add_argument('--wall', action='store_true', help='Balance training errors on LV and LV+MYO boundaries')
@@ -386,6 +403,10 @@ def main():
         p.error('--align-tail is only defined for native sampling')
     if args.pace and args.sampling != 'native':
         p.error('--pace requires --sampling native')
+    if args.duration and not args.pace:
+        p.error('--duration requires --pace')
+    if args.plane_context and not (args.view_detail and args.deep_detail):
+        p.error('--plane-context requires --view-detail and --deep-detail')
     if args.single_view and not args.biplane:
         p.error('--single-view requires --biplane')
     if args.transverse and not args.biplane:

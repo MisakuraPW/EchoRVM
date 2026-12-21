@@ -124,6 +124,43 @@ class TransferTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'lengths'):
             cr.vary_pace(x, [49,32,17,10,2], rng)
 
+    def test_duration_respects_padding_and_can_cross_clip_boundaries(self):
+        lengths = [42,17,16,2]
+        video = torch.arange(48).view(1,48,1,1).repeat(4,1,1,1)
+        for i,n in enumerate(lengths):
+            video[i,n:] = -100
+        stretch = cr.varied_lengths(lengths)
+        self.assertEqual(stretch, [50,20,19,2])
+        self.assertEqual(cr.varied_lengths(lengths,42), cr.varied_lengths(lengths,42))
+        actual = [50,14,19,2]
+        out = cr.vary_pace(video,lengths,torch.Generator().manual_seed(5),actual)
+        self.assertEqual(out.shape,(4,64,1,1))
+        for i,n in enumerate(actual):
+            self.assertEqual(out[i,0].item(),0)
+            self.assertTrue((out[i,n-1:] == lengths[i]-1).all())
+            self.assertTrue((out[i,:,0,0].diff() >= 0).all())
+        with self.assertRaises(ValueError):
+            cr.Cines([Path('training/bad')],'cpu',duration=True)
+        with self.assertRaises(ValueError):
+            cr.Cines([Path('validation/bad')],'cpu',pace=True,duration=True)
+
+    def test_duration_packing_keeps_mask_ef_view_and_original_lengths(self):
+        d = cr.Cines.__new__(cr.Cines)
+        d.lengths, d.durations = [17,16], [14,19]
+        d.labels = torch.tensor([44.,44.])
+        d.pace_rng = torch.Generator().manual_seed(13)
+        d.video = torch.stack([torch.arange(32),100+torch.arange(32)])[:,:,None,None]
+        d.sampling, d.detail, d.regularize, d.fractions = 'native',False,False,None
+        d.masks = torch.tensor([[1,2],[3,4]])[:,:,None,None]
+        with patch.object(cr,'translate',side_effect=lambda *x:x):
+            ids,x,n,_,m = d.batch([0,1],True)
+        self.assertEqual((ids,n),([1,0],[19,14]))
+        self.assertEqual(m.flatten().tolist(),[3,4,1,2])
+        self.assertEqual([x[0,18].item(),x[1,13].item()],[115.,16.])
+        ids,x,n,_,m = d.batch([0,1])
+        self.assertEqual((ids,n),([0,1],[17,16]))
+        torch.testing.assert_close(x,d.video.float())
+
     def test_spatial_transfer_does_not_mix_times(self):
         x = torch.arange(8).float()[:,None,None].expand(8, 196, 4).reshape(1,-1,4)
         positions = cr.spatial_positions(x, 8, 14, 20)
@@ -205,6 +242,28 @@ class TransferTests(unittest.TestCase):
         with patch.object(cr, 'model') as build:
             cr.from_protocol('t6','cpu',dict(detail=True,deep_detail=True))
             self.assertTrue(build.call_args.kwargs['deep_detail'])
+
+    def test_plane_conditioning_is_signed_trainable_and_replayed(self):
+        with self.assertRaises(ValueError):
+            cr.ContourDetail(deep=True,plane_context=True)
+        base = cr.ContourDetail(deep=True,view_detail=True)
+        with torch.no_grad():
+            base.exit[-1].weight.normal_()
+        head = cr.ContourDetail(deep=True,view_detail=True,plane_context=True)
+        self.assertEqual(head.load_state_dict(base.state_dict(),strict=False).missing_keys, ['plane_affine'])
+        x,coarse = torch.rand(2,32,32),torch.randn(2,4,16,16)
+        views = torch.tensor([0,1])
+        expected = base(x,coarse,views)
+        first = head(x,coarse,views)
+        torch.testing.assert_close(first,expected)
+        first.square().mean().backward()
+        self.assertGreater(float(head.plane_affine.grad.norm()),0.)
+        with torch.no_grad():
+            head.plane_affine.normal_()
+        self.assertFalse(torch.allclose(expected,head(x,coarse,views)))
+        with patch.object(cr,'model') as build:
+            cr.from_protocol('t6','cpu',dict(detail=True,view_detail=True,deep_detail=True,plane_context=True))
+            self.assertTrue(build.call_args.kwargs['plane_context'])
 
     def test_endpoint_motion_keeps_actual_local_frames_only(self):
         x = torch.rand(4,48,12,12)

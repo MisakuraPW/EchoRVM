@@ -29,15 +29,31 @@ def phase_resample(video, lengths, size=32):
     return torch.lerp(video[row, left], video[row, right], frac)
 
 
-def vary_pace(video, lengths, generator):
+def varied_lengths(lengths, seed=None):
+    """Use the maximum supported stretch for the memory probe; draw once per cine per epoch."""
+    intervals = np.asarray(lengths) - 1
+    scale = 1.2 if seed is None else np.random.default_rng(seed).uniform(.8, 1.2, len(lengths))
+    return (np.rint(intervals*scale).astype(int)+1).tolist()
+
+
+def vary_pace(video, lengths, generator, durations=None):
     """Warp the interior of the observed interval without synthesizing new images."""
     if not lengths or min(lengths) < 2 or max(lengths) > video.shape[1] or len(video) != len(lengths):
         raise ValueError('Invalid cine lengths for pace variation')
-    last = torch.as_tensor(lengths, device=video.device)[:, None] - 1
-    t = torch.minimum(torch.arange(video.shape[1], device=video.device)[None], last)
+    source = torch.as_tensor(lengths, device=video.device)[:, None] - 1
+    last, width = source, video.shape[1]
+    if durations is not None:
+        if len(durations) != len(lengths) or min(durations) < 2:
+            raise ValueError('Invalid target cine lengths')
+        last = torch.as_tensor(durations, device=video.device)[:, None] - 1
+        width = math.ceil(max(durations)/16)*16
+    t = torch.minimum(torch.arange(width, device=video.device)[None], last)
     rate = torch.rand((len(video), 1), device=video.device, generator=generator) * .8 - .4
     # The continuous map has slope in [0.6, 1.4] and fixes both endpoints.
-    src = (t + rate * t * (last - t) / last).round().long()
+    src = t + rate * t * (last - t) / last
+    if durations is not None:
+        src = src * source / last
+    src = src.round().long()
     return video[torch.arange(len(video), device=video.device)[:, None], src]
 
 
@@ -52,7 +68,8 @@ def fractional_targets(native):
 
 class Cines:
     """The development data fit on a single GPU in fp16, without the native masks."""
-    def __init__(self, paths, device, sampling='native', regularize=False, pace=False, area_targets=False):
+    def __init__(self, paths, device, sampling='native', regularize=False, pace=False, area_targets=False,
+                 duration=False):
         if sampling not in ('native', 'phase32'):
             raise ValueError('Unsupported temporal sampling')
         self.sampling = sampling
@@ -62,6 +79,8 @@ class Cines:
             raise ValueError('Regularization is only available for training views')
         if pace and sampling != 'native':
             raise ValueError('Pace variation requires native sampling')
+        if duration and not pace:
+            raise ValueError('Duration changes require pace variation')
         self.pace_rng = torch.Generator(device=device) if pace else None
         self.regularize = regularize
         self.paths = paths
@@ -112,12 +131,16 @@ class Cines:
             if len(v) < length:
                 self.video[i, len(v):] = self.video[i, len(v)-1:len(v)]
         self.by_length = sorted(range(len(paths)), key=lambda i: -self.lengths[i])
+        self.durations = varied_lengths(self.lengths) if duration else None
 
     def batch(self, ids, train=False):
-        ids = sorted(ids, key=lambda i: -self.lengths[i])
-        lengths = [self.lengths[i] for i in ids]
+        varying = train and self.durations is not None
+        active = self.durations if varying else self.lengths
+        ids = sorted(ids, key=lambda i: -active[i])
+        lengths = [active[i] for i in ids]
+        original = [self.lengths[i] for i in ids]
         idx = torch.tensor(ids, device=self.labels.device)
-        x = self.video[idx, :math.ceil(lengths[0]/16)*16].float()
+        x = self.video[idx, :math.ceil(max(original)/16)*16].float()
         y = self.masks[idx]
         if self.sampling == 'phase32':
             x = phase_resample(x, lengths)
@@ -127,7 +150,7 @@ class Cines:
             if self.fractions is not None:
                 extra += (self.fractions[idx],)
             if self.pace_rng is not None:
-                x = vary_pace(x, lengths, self.pace_rng)
+                x = vary_pace(x, original, self.pace_rng, lengths if varying else None)
             x, y, *extra = translate(x, y, *extra)
             if self.regularize:
                 x, y, *extra = augment(x, y, *extra)
@@ -205,7 +228,10 @@ def adapt_grid(net, side):
 
 
 def model(source, device, side=112, geometry=None, detail=False, align_tail=False, mono_fit=None,
-          view_detail=False, deep_detail=False, transverse=False, motion_detail=False, token_detail=False):
+          view_detail=False, deep_detail=False, transverse=False, motion_detail=False, token_detail=False,
+          plane_context=False):
+    if plane_context and not (detail and deep_detail and view_detail):
+        raise ValueError('Plane conditioning requires deep view refinement')
     if token_detail and not (detail and deep_detail):
         raise ValueError('Token projection requires a deep detail head')
     if motion_detail and not (detail and align_tail):
@@ -230,7 +256,8 @@ def model(source, device, side=112, geometry=None, detail=False, align_tail=Fals
         net.register_buffer('mono_fit', torch.tensor(mono_fit, dtype=torch.float32))
     if detail:
         net.detail = ContourDetail(view_detail=view_detail, deep=deep_detail, motion=motion_detail,
-                                   token_dim=net.seg.encoder_to_decoder.in_features if token_detail else None)
+                                   token_dim=net.seg.encoder_to_decoder.in_features if token_detail else None,
+                                   plane_context=plane_context)
     return net.to(device)
 
 
@@ -239,7 +266,8 @@ def from_protocol(source, device, protocol):
                  detail=protocol.get('detail',False), align_tail=protocol.get('align_tail',False),
                  mono_fit=protocol.get('mono_fit'), view_detail=protocol.get('view_detail',False),
                  deep_detail=protocol.get('deep_detail',False), transverse=protocol.get('transverse',False),
-                 motion_detail=protocol.get('motion_detail',False), token_detail=protocol.get('token_detail',False))
+                 motion_detail=protocol.get('motion_detail',False), token_detail=protocol.get('token_detail',False),
+                 plane_context=protocol.get('plane_context',False))
 
 
 def paired_shape(net, logits):

@@ -32,7 +32,7 @@ def local_motion(video, lengths):
 
 class ContourDetail(nn.Module):
     """Lift the CR prediction to the original frame's 2x canvas and learn its residual."""
-    def __init__(self, view_detail=False, deep=False, motion=False, token_dim=None):
+    def __init__(self, view_detail=False, deep=False, motion=False, token_dim=None, plane_context=False):
         super().__init__()
         self.fine = block(6, 12)
         self.mid = block(12, 20, 2)
@@ -48,6 +48,10 @@ class ContourDetail(nn.Module):
             self.whole = block(48, 64, 2)
             self.restore_half = block(112, 48)
             self.restore_context = block(80, 32)
+        if plane_context:
+            if not (deep and view_detail):
+                raise ValueError('Plane conditioning requires deep view refinement')
+            self.plane_affine = nn.Parameter(torch.zeros(2, 64, 1, 1))
         if motion:
             self.motion = nn.Sequential(nn.Conv2d(2, 12, 3, padding=1, bias=False),
                                         nn.GroupNorm(4, 12), nn.SiLU(),
@@ -63,6 +67,8 @@ class ContourDetail(nn.Module):
     def forward(self, image, coarse, views=None, motion=None, tokens=None):
         if image.shape != (len(coarse), 2*coarse.shape[-2], 2*coarse.shape[-1]):
             raise ValueError('Expected a 2x frame per segmentation request')
+        if self.view_detail and (views is None or views.shape != (len(image),) or views.dtype != torch.long):
+            raise ValueError('Expected a 2CH/4CH index per requested frame')
         def up(x):
             return F.interpolate(x, scale_factor=2, mode='bilinear', align_corners=False)
         base = up(coarse.float())
@@ -78,6 +84,10 @@ class ContourDetail(nn.Module):
         if hasattr(self, 'whole'):
             half = self.reduce_context(context)
             whole = self.whole(half)
+            if hasattr(self, 'plane_affine'):
+                sign = (2*views-1).to(whole)[:, None, None, None]
+                scale, bias = self.plane_affine.to(whole).unbind(0)
+                whole = whole + sign*(whole*scale + bias)
             if hasattr(self, 'lateral'):
                 n, c, h, w = whole.shape
                 if tokens is None or tokens.shape != (n, h*w, self.lateral[-1].in_features):
@@ -88,9 +98,7 @@ class ContourDetail(nn.Module):
         merged = self.merge(torch.cat((mid, up(context)), 1))
         residual = self.exit(torch.cat((fine, up(merged)), 1))
         if self.view_detail:
-            if views is None or views.shape != (len(image),) or views.dtype != torch.long:
-                raise ValueError('Expected a 2CH/4CH index per requested frame')
-            # Only the last 1x1 projection depends on the acquisition plane.
+            # Select the matching residual projection after the shared decoder.
             planes = residual.view(len(image), 2, 4, *residual.shape[-2:])
             residual = planes.gather(1, views[:,None,None,None,None].expand_as(planes[:, :1]))[:,0]
         return base + residual.float()
