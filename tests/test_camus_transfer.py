@@ -454,6 +454,31 @@ class TransferTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             quality.resolve(Path('.'),selection,dict(pair,split='testing'))
 
+    def test_quality_export_requires_matching_hash_and_complete_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            lock = dict(baseline='base', selected='new', arms={'base':{}, 'new':{}})
+            path = out/'selection.json'
+            runner.write_json(path, lock)
+            runner.write_json(out/'protocol.json',{'selection':runner.file_hash(path),'selected':'new'})
+            rows = [dict(method=name,split=split,scope=scope,quality=grade,patients=8,
+                         EF_MAE=4.5, mDice=90.)
+                    for name in lock['arms'] for split in ('VAL','TEST')
+                    for scope in ('paired_worst','views_pooled','2CH','4CH')
+                    for grade in ('All','Good','Medium','Poor','Good+Medium')]
+            summary.table(out/'quality.csv', rows)
+            runner.mark_done(out,['protocol.json','quality.csv'])
+            checked = summary.read_quality(out,path,lock)
+            self.assertEqual(len(checked),80)
+            summary.plot_quality(out,lock,checked)
+            self.assertTrue((out/'quality_test.pdf').is_file())
+            summary.table(out/'quality.csv',rows[:-1])
+            with self.assertRaisesRegex(ValueError,'Changed quality table'):
+                summary.read_quality(out,path,lock)
+            runner.mark_done(out,['protocol.json','quality.csv'])
+            with self.assertRaisesRegex(ValueError,'coverage mismatch'):
+                summary.read_quality(out,path,lock)
+
     def test_cross_arm_summary_requires_preexisting_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = ['summary', '--run', 'base', tmp, '--out', tmp, '--report']

@@ -216,12 +216,82 @@ def report(out, runs, lock, files):
         plot_intervals(out,lock,paired)
 
 
+def read_quality(folder, selection, lock):
+    meta = checked(folder,'protocol.json')
+    if meta['selection'] != sha(selection) or meta['selected'] != lock['selected']:
+        raise ValueError('Quality run did not use the locked selection')
+    path = folder/'quality.csv'
+    if sha(path) != read(folder/'DONE.json')['quality.csv']:
+        raise ValueError('Changed quality table')
+    with path.open(encoding='utf-8-sig', newline='') as f:
+        rows = list(csv.DictReader(f))
+    expected = {(name,split,scope,grade) for name in lock['arms']
+                for split in ('VAL','TEST')
+                for scope in ('2CH','4CH','paired_worst','views_pooled')
+                for grade in ('Good','Medium','Poor','All','Good+Medium')}
+    keys = {(r['method'],r['split'],r['scope'],r['quality']) for r in rows}
+    if keys != expected or len(rows) != len(keys):
+        raise ValueError('Quality table coverage mismatch')
+    return rows
+
+
+def plot_quality(out, lock, rows):
+    import matplotlib
+    matplotlib.use('Agg')
+    from matplotlib import pyplot as plt
+    from matplotlib.patches import Rectangle
+    base, selected = lock['baseline'], lock['selected']
+    data = {(r['method'],r['scope'],r['quality']):r for r in rows if r['split']=='TEST'}
+    fig, ax = plt.subplots(figsize=(11.5,7.1))
+    fig.subplots_adjust(left=.035, bottom=.02, top=.99, right=.98)
+    ax.set(xlim=(0,100),ylim=(0,100))
+    ax.axis('off')
+    def label(x,y,s,size=10,weight='normal',color='#22384a',align='left'):
+        ax.text(x,y,s,va='center',ha=align,fontsize=size,fontweight=weight,color=color)
+    label(0,95,'CAMUS   |   Test results by image quality',17,'bold')
+    label(0,89,f'Baseline: {base}      /      Selected on validation: {selected}      /      Same patients and acquisitions',10.5)
+    label(47,82,'EF MAE (pp), lower is better',11,'bold',align='center')
+    label(83,82,'mDice (%), higher is better',11,'bold',align='center')
+    for x,title in zip([0,14,26,40,52,63,75,87,99],
+                       ['Input','Quality','n','Baseline','Selected','Change','Baseline','Selected','Change']):
+        label(x,77,title,10,'bold',align='left' if x<26 else 'right')
+    for j,(scope,title) in enumerate([('paired_worst','Both views'),('4CH','4CH'),('2CH','2CH')]):
+        y = 71 - j*21
+        ax.hlines(y+3,0,100,color='#b8c8ce',linewidth=.7)
+        for i,grade in enumerate(['All','Good','Medium','Poor']):
+            a,b = (data[name,scope,grade] for name in (base,selected))
+            if a['patients'] != b['patients']:
+                raise ValueError('Unmatched quality panels')
+            pos=y-4.7*i
+            if i==0:
+                ax.add_patch(Rectangle((0,pos-2.35),100,4.75,fc='#eef3f5',ec='none'))
+                label(.6,pos,title,10,'bold')
+            label(14,pos,grade)
+            label(26,pos,a['patients'],align='right')
+            for field,x,sign in [('EF_MAE',40,-1),('mDice',75,1)]:
+                if not b[field]:
+                    label(x+12,pos,'n/a',align='right')
+                    continue
+                first,last = float(a[field]),float(b[field])
+                gain = (last-first)*sign
+                color = '#147360' if gain>=.005 else ('#a44415' if gain<=-.005 else '#596671')
+                label(x,pos,f'{first:.2f}',align='right')
+                label(x+12,pos,f'{last:.2f}',weight='bold',align='right')
+                label(x+23.5,pos,f'{last-first:+.2f}',color=color,align='right')
+    label(0,8,'Change = selected minus baseline in percentage points. Green indicates improvement; orange indicates deterioration.',9.6)
+    label(0,3.8,'Paired quality takes the worse view. Single views use their own grade. Small groups are descriptive, not model-selection criteria.',9.3)
+    fig.savefig(out/'quality_test.png',dpi=170)
+    fig.savefig(out/'quality_test.pdf')
+    plt.close(fig)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--run', nargs=2, action='append', required=True, metavar=('LABEL','SEALED_DIRECTORY'))
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--report',action='store_true',help='Read only sealed aggregate TEST metrics after VAL selection')
     p.add_argument('--paired', type=Path, nargs='*', default=[])
+    p.add_argument('--quality-dir',type=Path,help='Verified supplemental quality aggregates (report only)')
     args = p.parse_args()
     runs = {name:Path(path) for name,path in args.run}
     if len(runs) != len(args.run):
@@ -233,6 +303,11 @@ def main():
         if not dest.is_file() or read(dest)!=lock:
             raise RuntimeError('Missing or changed VAL selection')
         report(args.out,runs,lock,args.paired)
+        if args.quality_dir:
+            rows = read_quality(args.quality_dir,dest,lock)
+            table(args.out/'quality_selected.csv',[r for r in rows if r['method'] in
+                                                  {lock['baseline'], lock['selected']}])
+            plot_quality(args.out,lock,rows)
     else:
         with dest.open('x',encoding='utf-8') as f:
             json.dump(lock,f,indent=2,allow_nan=False)
