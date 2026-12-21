@@ -165,11 +165,14 @@ def adapt_grid(net, side):
 
 
 def model(source, device, side=112, geometry=None, detail=False, align_tail=False, mono_fit=None,
-          view_detail=False, deep_detail=False):
+          view_detail=False, deep_detail=False, transverse=False):
     if (view_detail or deep_detail) and not detail:
         raise ValueError('View-specific or deep output requires the detail head')
+    if transverse and geometry is None:
+        raise ValueError('Transverse readout requires paired calibration')
     net = load(source)
     net.align_tail = align_tail
+    net.transverse = transverse
     adapt_grid(net, side)
     expand_seg(net.seg)
     net.requires_grad_(True).train()
@@ -190,7 +193,11 @@ def from_protocol(source, device, protocol):
     return model(source, device, side=protocol.get('side',112), geometry=protocol.get('geometry_fit'),
                  detail=protocol.get('detail',False), align_tail=protocol.get('align_tail',False),
                  mono_fit=protocol.get('mono_fit'), view_detail=protocol.get('view_detail',False),
-                 deep_detail=protocol.get('deep_detail',False))
+                 deep_detail=protocol.get('deep_detail',False), transverse=protocol.get('transverse',False))
+
+
+def paired_shape(net, logits):
+    return biplane(logits, net.geometry, transverse=getattr(net,'transverse',False))
 
 
 def refine(net, image, coarse, ids):
@@ -301,7 +308,7 @@ def losses(net, batch):
         order = pair_order(ids)
         mean = pred[order].view(-1,2).mean(1)
         paired = z.view(len(order), 2, 4, *z.shape[-2:])[order].flatten(0,1)
-        fused = .5*(mean + biplane(paired, net.geometry))
+        fused = .5*(mean + paired_shape(net, paired))
         if hasattr(net, 'mono_fit'):
             views = torch.arange(len(order), device=z.device) % 2
             mono = .5*(pred[order] + single_view(paired, net.mono_fit, views))

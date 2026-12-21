@@ -343,11 +343,36 @@ class TransferTests(unittest.TestCase):
         np.testing.assert_allclose(bp.fit_train(data), [.8,3], atol=5e-5)
         for view in (0,1):
             np.testing.assert_allclose(bp.fit_train(data, view=view), [.8,3], atol=5e-5)
+        target = bp.change(gt.view(-1, 2, 2, 40, 40), transverse=True)*.95+.5
+        data.labels = target.repeat_interleave(2)
+        np.testing.assert_allclose(bp.fit_train(data, transverse=True), [.95,.5], atol=5e-5)
+        with self.assertRaisesRegex(ValueError,'only for a pair'):
+            bp.fit_train(data, view=0, transverse=True)
         data.paths[1] = Path('validation/fake')
         with self.assertRaises(ValueError):
             bp.fit_train(data)
         with self.assertRaises(ValueError):
             bp.fit_train(data, view=1)
+
+    def test_transverse_width_is_phase_invariant_and_suppresses_length_only_change(self):
+        masks = torch.zeros(1,2,2,64,64)
+        masks[:,:,0,4:60,20:44] = 1
+        masks[:,:,1,12:52,20:44] = 1
+        self.assertLess(bp.change(masks,transverse=True).item(), .1)
+        self.assertGreater(bp.change(masks).item(), 20.)
+        masks[:,:,1,:,20:32] = 0
+        self.assertAlmostEqual(bp.change(masks,transverse=True).item(), 75., delta=.1)
+        masks[:,0] = masks[:,0].flip(1)
+        self.assertAlmostEqual(bp.change(masks,transverse=True).item(), 75., delta=.1)
+        z = torch.randn(8,4,32,32,requires_grad=True)
+        net = SimpleNamespace(geometry=torch.tensor([.95,.5]), transverse=True)
+        width = cr.paired_shape(net,z)
+        torch.testing.assert_close(width,bp.biplane(z,net.geometry,transverse=True))
+        width.sum().backward()
+        self.assertTrue(torch.isfinite(z.grad).all() and (z.grad.flatten(1).norm(dim=1)>0).all())
+        with patch.object(cr, 'model') as build:
+            cr.from_protocol('t6','cpu',dict(transverse=True))
+            self.assertTrue(build.call_args.kwargs['transverse'])
 
     def test_single_view_fusion_never_reads_the_other_acquisition(self):
         logits = torch.randn(12, 4, 32, 32, requires_grad=True)

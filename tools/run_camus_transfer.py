@@ -193,11 +193,11 @@ def run(args, out, ckpt):
     validation = Cines(val_paths, 'cuda', args.sampling)
     if training.side != args.side or validation.side != args.side:
         raise ValueError('Cache resolution mismatch')
-    geometry = fit_train(training) if args.biplane else None
+    geometry = fit_train(training, transverse=args.transverse) if args.biplane else None
     mono_fit = [list(fit_train(training, view=i)) for i in (0, 1)] if args.single_view else None
     net = model(args.source, 'cuda', side=args.side, geometry=geometry, detail=args.detail,
                 align_tail=args.align_tail, mono_fit=mono_fit, view_detail=args.view_detail,
-                deep_detail=args.deep_detail)
+                deep_detail=args.deep_detail, transverse=args.transverse)
     net.wall = args.wall
     files = [Path(__file__), ROOT/'research_pipeline/camus_biplane.py', ROOT/'research_pipeline/camus_detail.py',
              ROOT/'research_pipeline/camus_augment.py']
@@ -225,6 +225,10 @@ def run(args, out, ckpt):
                         primary='joint_biplane = 0.5 mean_views + 0.5 shape',
                         loss='seg as T6_CAMUS_shared + (smoothL1(view) + smoothL1(joint_biplane))/40, beta=2',
                         selection='minimum VAL joint_biplane MAE pp + 0.5*(100-macro 112 Dice %), earliest tie')
+    if args.transverse:
+        protocol.update(arm=protocol['arm']+'_width', transverse=True,
+                        geometry='TRAIN affine on paired A/L changes; squared predicted LV probabilities; '
+                                 'single-view ablation, if used, retains A/sqrt(L)')
     if args.detail:
         protocol.update(arm=protocol['arm']+'_detail', detail=True,
                         detail_parameters=sum(p.numel() for p in net.detail.parameters()),
@@ -293,6 +297,7 @@ def main():
     p.add_argument('--sampling', choices=('native', 'phase32'), default='native')
     p.add_argument('--side', type=int, choices=(112, 160), default=112)
     p.add_argument('--biplane', action='store_true', help='Train views as pairs and couple EF to predicted contours')
+    p.add_argument('--transverse', action='store_true', help='Use A/L change in the paired EF readout')
     p.add_argument('--detail', action='store_true', help='Refine segmentation on aligned 224-pixel images')
     p.add_argument('--view-detail', action='store_true', help='Separate only the final detail projection by view')
     p.add_argument('--deep-detail', action='store_true', help='Expand the endpoint refiner to 28 and 14 pixels')
@@ -312,6 +317,8 @@ def main():
         p.error('--align-tail is only defined for native sampling')
     if args.single_view and not args.biplane:
         p.error('--single-view requires --biplane')
+    if args.transverse and not args.biplane:
+        p.error('--transverse requires --biplane')
     name = args.tag + ('_smoke' if args.smoke else '')
     out, ckpt = args.output/'result'/name, args.output/'ckpt'/name
     with run_lock(out):

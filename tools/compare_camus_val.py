@@ -142,7 +142,10 @@ def main():
     configs = {tag:read(args.output/'result'/tag/'protocol.json') for tag in [args.baseline,*args.candidate]}
     side = configs[args.baseline].get('side',112)
     fits = {tuple(c['geometry_fit']) for c in configs.values() if c.get('side',112)==side and c.get('geometry_fit')}
-    ref = next(iter(fits)) if len(fits)==1 else None
+    # The optional diagnostic is a post-hoc A/sqrt(L) estimate on a direct-only model.
+    use_reference = not configs[args.baseline].get('geometry_fit') and not any(
+        c.get('transverse') for c in configs.values())
+    ref = next(iter(fits)) if use_reference and len(fits)==1 else None
     baseline, sha, quality = replay(args, args.baseline, ref)
     report = dict(baseline=args.baseline, sha256=sha, split='validation', counts='patients',
                   bootstrap='5000 paired patient resamples; descriptive after model selection', arms={},

@@ -6,7 +6,7 @@ from scipy.ndimage import binary_erosion
 from scipy.spatial import cKDTree
 
 from .camus_biplane import biplane, single_view
-from .camus_transfer import forward, refine
+from .camus_transfer import forward, paired_shape, refine
 from .camus_transfer_data import CLASSES, VIEWS, fit_box
 
 
@@ -149,7 +149,7 @@ def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_
     ef['mean_views'] = regression(labels, estimate)
     primary = 'mean_views'
     if hasattr(net, 'geometry'):
-        geometry = biplane(outputs.flatten(0,1), net.geometry).cpu().numpy()
+        geometry = paired_shape(net, outputs.flatten(0,1)).cpu().numpy()
         ef['shape'] = regression(labels, geometry)
         estimate = .5*(geometry+estimate)
         primary = 'joint_biplane'
