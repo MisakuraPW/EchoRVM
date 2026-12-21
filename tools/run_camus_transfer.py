@@ -202,6 +202,9 @@ def run(args, out, ckpt):
                 deep_detail=args.deep_detail, transverse=args.transverse, motion_detail=args.motion_detail)
     net.wall = args.wall
     net.contraction = args.contraction
+    if args.view_contrast:
+        fits = [list(fit_train(training, view=i)) for i in (0, 1)]
+        net.register_buffer('contrast_fit', torch.tensor(fits, device='cuda'), persistent=False)
     files = [Path(__file__), ROOT/'research_pipeline/camus_biplane.py', ROOT/'research_pipeline/camus_detail.py',
              ROOT/'research_pipeline/camus_augment.py']
     files += sorted((ROOT/'research_pipeline').glob('camus_transfer*.py'))
@@ -276,6 +279,11 @@ def run(args, out, ckpt):
                         contraction='TRAIN only: add 0.15/20 * smoothL1(100 * signed change in log(A/L) '
                                     'per acquisition, beta=2) on final predicted LV vs same-view labels; '
                                     'skip empty targets. No test-time change.')
+    if args.view_contrast:
+        protocol.update(arm=protocol['arm']+'_contrast', contrast_fit=fits,
+                        contrast='TRAIN only: add 0.25/20 * smoothL1(half difference of direct EF predictions '
+                                 'vs half difference of calibrated A^2/L contraction proxies from TRAIN masks, '
+                                 'beta=2); unchanged patient EF targets and inference.')
     if (out/'protocol.json').exists() and read(out/'protocol.json') != protocol:
         raise ValueError('Existing run differs; use a new tag')
     write_json(out/'protocol.json', protocol)
@@ -316,6 +324,7 @@ def main():
     p.add_argument('--biplane', action='store_true', help='Train views as pairs and couple EF to predicted contours')
     p.add_argument('--transverse', action='store_true', help='Use A/L change in the paired EF readout')
     p.add_argument('--contraction', action='store_true', help='Supervise each training view on its own change in LV width')
+    p.add_argument('--view-contrast', action='store_true', help='Explain paired EF differences using TRAIN silhouettes')
     p.add_argument('--detail', action='store_true', help='Refine segmentation on aligned 224-pixel images')
     p.add_argument('--view-detail', action='store_true', help='Separate only the final detail projection by view')
     p.add_argument('--deep-detail', action='store_true', help='Expand the endpoint refiner to 28 and 14 pixels')
@@ -333,6 +342,8 @@ def main():
         p.error('--seed must be an unsigned 32-bit integer')
     if args.contraction and not args.transverse:
         p.error('--contraction requires --transverse')
+    if args.view_contrast and not args.biplane:
+        p.error('--view-contrast requires --biplane')
     if args.detail and args.side != 112:
         p.error('--detail requires --side 112')
     if (args.view_detail or args.deep_detail) and not args.detail:

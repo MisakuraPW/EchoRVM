@@ -10,7 +10,7 @@ from torch.nn import functional as F
 from models.video_mae import flat_sinusoid
 from .ar_jm import load
 from .camus_augment import augment
-from .camus_biplane import biplane, contraction_loss, pair_order, single_view
+from .camus_biplane import biplane, contraction_loss, contrast_loss, pair_order, single_view
 from .camus_detail import ContourDetail, local_motion
 from .camus_transfer_data import VIEWS, resize
 
@@ -347,6 +347,10 @@ def losses(net, batch):
     if getattr(net, 'contraction', False):
         # Both endpoints are adjacent within a view, even after sorting by cine length.
         total = total + (.15/20)*contraction_loss(z, extra[1] if extra else y)
+    if hasattr(net, 'contrast_fit'):
+        # Use the same 112-pixel TRAIN grid as the two affine fits.
+        targets = y.view(len(ids), 2, *y.shape[-2:])[order].flatten(0, 1)
+        total = total + (.25/20)*contrast_loss(pred[order].view(-1, 2), targets, net.contrast_fit)
     return torch.stack((total, seg, ef))
 
 

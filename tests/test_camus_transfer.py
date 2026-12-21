@@ -492,6 +492,43 @@ class TransferTests(unittest.TestCase):
         torch.testing.assert_close(trained[1:],original[1:])
         torch.testing.assert_close(trained[0],original[0]+.15/20*bp.contraction_loss(z,target))
 
+    def test_view_contrast_ignores_mean_and_respects_plane_order(self):
+        fit = torch.tensor([[.95,1.],[.8,3.]])
+        y = torch.zeros(8,32,32,dtype=torch.long)
+        y[:,2:30,6:26] = 1
+        y[1,2:30,6:18] = 0
+        y[7,2:30,6:14] = 0
+        pred = torch.full((2,2),50.,requires_grad=True)
+        loss = bp.contrast_loss(pred,y,fit)
+        torch.testing.assert_close(loss,bp.contrast_loss(pred+torch.tensor([[8.],[-7.]]),y,fit))
+        swap = y.view(2,2,2,32,32).flip(1).flatten(0,2)
+        torch.testing.assert_close(loss,bp.contrast_loss(pred.flip(1),swap,fit.flip(0)))
+        loss.backward()
+        self.assertTrue(float(pred.grad[0,0])<0<float(pred.grad[1,0]))
+        torch.testing.assert_close(pred.grad.sum(1),torch.zeros(2))
+        with self.assertRaises(ValueError):
+            bp.contrast_loss(pred,y[:4],fit)
+
+    def test_view_contrast_only_changes_train_loss_and_unpacks_sorted_cines(self):
+        net = nn.Module()
+        net.register_buffer('geometry',torch.tensor([1.,0.]))
+        ids = [5,0,4,1]
+        pred = torch.tensor([48.,37.,64.,44.])
+        z = torch.randn(8,4,32,32)
+        masks = torch.randint(4,(4,2,32,32))
+        labels = torch.tensor([52.,38.,52.,38.])
+        fit = torch.tensor([[.7,2.],[.9,1.]])
+        def run(p):
+            with patch.object(cr,'forward',return_value=(pred[p],z.view(4,2,4,32,32)[p].flatten(0,1))):
+                return cr.losses(net,([ids[i] for i in p],torch.zeros(4),None,labels[p],masks[p].flatten(0,1)))
+        original = run([0,1,2,3])
+        net.register_buffer('contrast_fit',fit,persistent=False)
+        updated = run([0,1,2,3])
+        self.assertNotIn('contrast_fit',net.state_dict())
+        self.assertGreater(float(updated[0]),float(original[0]))
+        torch.testing.assert_close(updated[1:],original[1:])
+        torch.testing.assert_close(updated,run([3,2,0,1]))
+
     def test_single_view_fusion_never_reads_the_other_acquisition(self):
         logits = torch.randn(12, 4, 32, 32, requires_grad=True)
         fit = torch.tensor([[.82,-1.], [.78,3.]])

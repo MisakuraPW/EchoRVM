@@ -105,6 +105,20 @@ def single_view(logits, params, views):
     return slope*raw + intercept
 
 
+def contrast_loss(predictions, targets, params):
+    """TRAIN only: explain the antisymmetric part of paired predictions by visible motion."""
+    if (predictions.ndim != 2 or predictions.shape[1] != 2 or params.shape != (2, 2)
+            or targets.ndim != 3 or len(targets) != predictions.numel()*2):
+        raise ValueError('Expected two ordered acquisitions and four masks per patient')
+    masks = (targets == 1).reshape(-1, 2, *targets.shape[-2:])
+    valid = masks.flatten(2).any(-1).view(-1, 4).all(1)
+    proxy = single_change(masks).view(-1, 2)*params[:, 0] + params[:, 1]
+    observed = .5*(proxy[:, 0]-proxy[:, 1])
+    estimated = .5*(predictions[:, 0]-predictions[:, 1])
+    diff = torch.nn.functional.smooth_l1_loss(estimated, observed, beta=2., reduction='none')
+    return (diff*valid).sum()/valid.sum().clamp_min(1)
+
+
 def pair_order(ids):
     order = sorted(range(len(ids)), key=ids.__getitem__)
     if (len(ids) % 2 or len(set(ids)) != len(ids) or any(
