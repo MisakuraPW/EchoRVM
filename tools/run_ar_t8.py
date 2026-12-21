@@ -72,6 +72,10 @@ def origin(net):
     if (pair!=(3,4) or summary['epoch']!=8 or summary['protocol_sha256']!=IDENTITY
             or lock!={'JO2':JO2_SHA,'JO':file_hash(best),'pair':[3,4]} or file_hash(mean)!=JO2_SHA):
         raise ValueError('Not the original JO trajectory')
+    return checked_mean(net,summary,best,pair,mean,cycle.ORIGINAL/'JO/summary.json','Original JO')
+
+
+def checked_mean(net,summary,best,pair,mean,summary_path,trajectory):
     # Reproduce the old FP32 half-sum exactly before constructing the new FP64 sum.
     expected,meta = cycle.averaged(net,summary,best,pair)
     load = lambda path: torch.load(path,map_location='cpu',weights_only=False)
@@ -90,17 +94,17 @@ def origin(net):
             if record['sha256']!=sha or record['bytes']!=path.stat().st_size:
                 raise ValueError('JO digest mismatch: '+path.name)
             payload = load(path)
-            if (payload['epoch']!=e or payload['identity']!=IDENTITY or
+            if (payload['epoch']!=e or payload['identity']!=summary['protocol_sha256'] or
                     any(payload[k]!=ref[k] for k in ('version','source','source_ssl_model'))):
                 raise ValueError('JO identity mismatch: '+path.name)
             stamps[path.name] = sha
             yield e,payload['model']
 
     state = mean6(net,snapshots())
-    return state,dict(epochs=list(EPOCHS),source_sha=stamps,identity=IDENTITY,trainable=meta['trainable'],
-                      summary_sha=file_hash(cycle.ORIGINAL/'JO/summary.json'),tensor_sha=signature(state),
-                      old_pair_replay=True,JO2_reference_sha=JO2_SHA,
-                      method='Original JO 3-8; trainable FP64 sum / 6 cast to FP32, frozen tensors bitwise fixed')
+    return state,dict(epochs=list(EPOCHS),source_sha=stamps,identity=summary['protocol_sha256'],trainable=meta['trainable'],
+                      summary_sha=file_hash(summary_path),tensor_sha=signature(state),
+                      old_pair_replay=True,JO2_reference_sha=file_hash(mean),
+                      method=trajectory+' 3-8; trainable FP64 sum / 6 cast to FP32, frozen tensors bitwise fixed')
 
 
 def prepare(tag,smoke,check):
