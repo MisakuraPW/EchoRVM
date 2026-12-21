@@ -13,7 +13,7 @@ from tools.overnight_jr import FS, HERE, Queue
 
 STUDIES = dict(t1=('EShift','EPair'), tseg=('SContrast','SWide'), t3=('Espan','Esize'))
 ARMS = dict(STUDIES, t4=('EInside','EContour'), t5=('SFinal','SDist'), t6=('T6',), t7=('EFOV',),
-            t8=('T8',), t9=('T9',), t10=('T10',), t11=('T11',))
+            t8=('T8',), t9=('T9',), t10=('T10',), t11=('T11',), t12=('T12',))
 
 
 def verify(root, study):
@@ -39,6 +39,9 @@ def verify(root, study):
     if study=='t11' and len(lock.get('T11',''))==64 and set(lock.get('fitted',{}))=={'Mean6','JOD','JA','JF'}:
         names = {'T11'}
         required.update(['Mean6.json','initial_val.json','val_ef.csv','val_seg.csv'])
+    if study=='t12' and len(lock.get('T12',''))==64 and set(lock.get('fitted',{}))=={'ShiftJO','JOD','JA','JF'}:
+        names = {'T12'}
+        required.update(['C.csv','C.json','C.png','ShiftJO.json','val_ef.csv','val_seg.csv'])
     if not required.issubset(seal) or names != set(ARMS[study]):
         raise ValueError('Incomplete official endpoints')
     path = root.parent/(root.name+'_pure.tgz')
@@ -89,6 +92,7 @@ if __name__=='__main__':
     modes.add_argument('--t9-only', action='store_true')
     modes.add_argument('--t10-only', action='store_true')
     modes.add_argument('--t11-only', action='store_true')
+    modes.add_argument('--t12-only', action='store_true')
     opt = parser.parse_args()
     studies = list(STUDIES)
     selected = [k for k in ARMS if k not in STUDIES and getattr(opt,k+'_only')] or studies[studies.index(opt.from_study):]

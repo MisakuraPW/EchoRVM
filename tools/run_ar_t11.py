@@ -63,21 +63,21 @@ def prepare(tag,smoke,check):
     return cfg,p,exp,initial,weights
 
 
-def names(x):
+def names(x,arm='T11'):
     if isinstance(x,dict):
-        return {k.replace('JR','T6').replace('JAlign','T11'):names(v) for k,v in x.items()}
+        return {k.replace('JR','T6').replace('JAlign',arm):names(v,arm) for k,v in x.items()}
     if isinstance(x,list):
-        return [names(v) for v in x]
-    return {'JR':'T6','JAlign':'T11'}.get(x,x) if isinstance(x,str) else x
+        return [names(v,arm) for v in x]
+    return {'JR':'T6','JAlign':arm}.get(x,x) if isinstance(x,str) else x
 
 
-def replay(dest,rows,data):
+def replay(dest,rows,data,candidate='T11'):
     old = {(r['case'],int(r['end'])):r for r in recipe.jm.table(BASE/'val_ef.csv')}
     labels = {(r['case'],int(r['f'])):r for r in recipe.jm.table(BASE/'val_seg.csv') if r['model']=='T6'}
     n = {recipe.jm.opaque(c['patient']):c['frames'] for c in data.cases}
     reads,frames = {},[]
     for arm in ('JR','JAlign'):
-        name = names(arm)
+        name = names(arm,candidate)
         for r in rows[arm]:
             case = recipe.jm.opaque(r['patient'])
             if r['view']=='ef':
@@ -108,7 +108,7 @@ def replay(dest,rows,data):
 
 
 @torch.no_grad()
-def evaluate(models,data,anchor,dest,split,smoke):
+def evaluate(models,data,anchor,dest,split,smoke,*,arm='T11'):
     if split not in ('val','test') or (split=='test' and (smoke or not (dest/'TEST_LOCK.json').exists()
             or read(dest/'TEST_LOCK.json')['decision']!=file_hash(dest/'decision.json'))):
         raise ValueError('Missing VAL lock')
@@ -128,11 +128,11 @@ def evaluate(models,data,anchor,dest,split,smoke):
                 for k in ('instant','dice_mean','dice_global_mean','mae_pp'))):
             raise ValueError('T6 aggregate drift')
         if split=='val':
-            report['replay'] = replay(dest,rows,data)
+            report['replay'] = replay(dest,rows,data,arm)
             decision = recipe.t6.decision(report,'JAlign')
             lock_selection(dest/'decision.json',dict(decision,reference='T6'))
     report['seconds'] = time.perf_counter()-start
-    write_json(dest/(split+'.json'),names(report))
+    write_json(dest/(split+'.json'),names(report,arm))
 
 
 def run(cfg,p,exp,initial,weights,dest,ckpt):
@@ -157,15 +157,21 @@ def run(cfg,p,exp,initial,weights,dest,ckpt):
         if not smoke and (metrics['ef128'],metrics['patients'],metrics['source_frames'])!=(1131,1288,2576):
             raise ValueError('Incomplete initial VAL')
         lock_selection(dest/'initial_val.json',dict(Mean6=metrics))
+    finish(cfg,p,exp,initial,origin,dest,ckpt)
+
+
+def finish(cfg,p,exp,initial,origin,dest,ckpt,*,arm='T11',base='Mean6',common=avg.COMMON,formal=avg.FORMAL):
+    smoke = p['smoke']
+    anchor = cfg['stages'][0]['anchor']
     if (dest/'fitted.json').exists():
         fitted = read(dest/'fitted.json')
-        if fitted['Mean6']!=origin['sha256']:
+        if fitted[base]!=origin['sha256']:
             raise ValueError('Changed mean')
     else:
-        fitted = recipe.fit(exp,initial,cfg,p,origin,dest,ckpt,base='Mean6')
+        fitted = recipe.fit(exp,initial,cfg,p,origin,dest,ckpt,base=base)
         gc.collect()
         torch.cuda.empty_cache()
-    new,sha = recipe.assemble(exp,ckpt,fitted,arm='T11',base='Mean6')
+    new,sha = recipe.assemble(exp,ckpt,fitted,arm=arm,base=base)
     models = dict(JR=recipe.live.load(CKPT/'T6.pt','cuda'),JAlign=new)
     case = next(c for c in recipe.jf._load_manifest(cfg['data']['ef_recipe']['data']['manifest'])['train']
                 if c['frames']>=256)
@@ -174,14 +180,14 @@ def run(cfg,p,exp,initial,weights,dest,ckpt):
     if not smoke:
         recipe.plot(dest,fitted,origin)
         if not (dest/'timing.json').exists():
-            write_json(dest/'timing.json',names(recipe.report.timing(models,x)))
+            write_json(dest/'timing.json',names(recipe.report.timing(models,x),arm))
     if not (dest/'val.json').exists():
-        evaluate(models,exp.val,anchor,dest,'val',smoke)
+        evaluate(models,exp.val,anchor,dest,'val',smoke,arm=arm)
     if not smoke:
-        lock_selection(dest/'TEST_LOCK.json',dict(T11=sha,T6=SOURCE,fitted=fitted,decision=file_hash(dest/'decision.json')))
+        lock_selection(dest/'TEST_LOCK.json',{arm:sha,'T6':SOURCE,'fitted':fitted,'decision':file_hash(dest/'decision.json')})
         if not (dest/'test.json').exists():
-            evaluate(models,recipe.jo.parent.heldout(cfg,exp),anchor,dest,'test',False)
-    mark_done(dest,avg.COMMON if smoke else avg.FORMAL)
+            evaluate(models,recipe.jo.parent.heldout(cfg,exp),anchor,dest,'test',False,arm=arm)
+    mark_done(dest,common if smoke else formal)
 
 
 def main():
