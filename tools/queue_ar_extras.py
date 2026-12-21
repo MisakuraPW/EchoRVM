@@ -13,7 +13,7 @@ from tools.overnight_jr import FS, HERE, Queue
 
 STUDIES = dict(t1=('EShift','EPair'), tseg=('SContrast','SWide'), t3=('Espan','Esize'))
 ARMS = dict(STUDIES, t4=('EInside','EContour'), t5=('SFinal','SDist'), t6=('T6',), t7=('EFOV',),
-            t8=('T8',), t9=('T9',))
+            t8=('T8',), t9=('T9',), t10=('T10',))
 
 
 def verify(root, study):
@@ -33,6 +33,9 @@ def verify(root, study):
     if study=='t9' and len(lock.get('T9',''))==64 and set(lock.get('fitted',{}))=={'PairJO','JOD','JA','JF'}:
         names = {'T9'}
         required.update(['PairJO.json','val_windows.json'])
+    if study=='t10' and len(lock.get('T10',''))==64 and set(lock.get('fitted',{}))=={'T6_mean','JOD','T6_JA','JF'}:
+        names = {'T10'}
+        required.update(['features.json','val_ef.csv','val_seg.csv'])
     if not required.issubset(seal) or names != set(ARMS[study]):
         raise ValueError('Incomplete official endpoints')
     path = root.parent/(root.name+'_pure.tgz')
@@ -81,6 +84,7 @@ if __name__=='__main__':
     modes.add_argument('--t7-only', action='store_true')
     modes.add_argument('--t8-only', action='store_true')
     modes.add_argument('--t9-only', action='store_true')
+    modes.add_argument('--t10-only', action='store_true')
     opt = parser.parse_args()
     studies = list(STUDIES)
     selected = [k for k in ARMS if k not in STUDIES and getattr(opt,k+'_only')] or studies[studies.index(opt.from_study):]

@@ -92,7 +92,7 @@ def collect(net, datasets, cases, cap, name, *, device='cuda', workers=2):
     gray = torch.empty(n,v,2,112,112)
     lengths = [min(c['frames'],cap)//16 for c in cases]
     where = {c['patient']:i for i,c in enumerate(cases)}
-    desc = torch.zeros(len(cases), 2 if train else 1, max(lengths), 16, 384)
+    desc = torch.zeros(len(cases), 2 if train else 1, max(lengths,default=0), 16, 384)
     hits = [0]*len(cases)
     start = time.perf_counter()
     coverage = []
@@ -112,6 +112,7 @@ def collect(net, datasets, cases, cap, name, *, device='cuda', workers=2):
                                              prefetch_factor=1 if workers else None,
                                              collate_fn=decoder.identity)
         offset = clips = shifted = 0
+        translations = []
         for batch in loader:
             stop = offset+len(batch)
             targets = torch.stack([s['mask'] for s in batch])
@@ -127,7 +128,7 @@ def collect(net, datasets, cases, cap, name, *, device='cuda', workers=2):
                 x = torch.stack([batch[i]['video'][t:t+16] for i in active]).to(device)
                 result = net.backbone.stream_clip(x,None if state is None else state[:len(active)])
                 state = result['final_state']
-                pooled = result['frame_outputs'].mean(2).cpu() if j==0 else None
+                pooled = result['frame_outputs'].mean(2).cpu() if j==0 and cases else None
                 for b,i in enumerate(active):
                     sample = batch[i]
                     ix = where.get(sample['patient'])
@@ -144,6 +145,7 @@ def collect(net, datasets, cases, cap, name, *, device='cuda', workers=2):
                 raise ValueError('Missing real targets')
             clips += sum(len(s['video'])//16 for s in batch)
             shifted += sum(s.get('source_start',0)>0 for s in batch)
+            translations.extend((s['spatial'],s['fallback']) for s in batch if 'spatial' in s)
             offset = stop
             if stop%480==0 or stop==n:
                 elapsed = time.perf_counter()-start
@@ -151,6 +153,14 @@ def collect(net, datasets, cases, cap, name, *, device='cuda', workers=2):
         if offset!=n:
             raise ValueError('Incomplete feature cache')
         coverage.append(dict(cases=n,targets=2*n,shifted=shifted,clips=clips))
+        if translations:
+            if len(translations)!=n:
+                raise ValueError('Missing translation record')
+            hist = [0]*64
+            for (dy,dx),_ in translations:
+                hist[8*(dy%8)+dx%8] += 1
+            coverage[-1].update(spatial_applied=n-hist[0],spatial_fallback=sum(b for _,b in translations),
+                                spatial_hist_yx=hist)
     # A few EF cases have no segmentation label. Never require an intersection.
     missing = [i for i,k in enumerate(hits) if not k]
     for i in missing:
