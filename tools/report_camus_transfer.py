@@ -32,6 +32,13 @@ def row(name, split, scores):
                 EF_MAE=main['mae'], EF_RMSE=main['rmse'], EF_bias=main['bias'],
                 EF_r=main['pearson'], EF_R2=main['r2'],
                 A2C_MAE=ef['2CH']['mae'], A4C_MAE=ef['4CH']['mae'],
+                A2C_direct_MAE=ef.get('2CH_direct',ef['2CH'])['mae'],
+                A4C_direct_MAE=ef.get('4CH_direct',ef['4CH'])['mae'],
+                A4C_shape_MAE=ef.get('4CH_shape',{}).get('mae'),
+                A4C_GM_MAE=ef.get('4CH_good_medium',{}).get('mae'),
+                A4C_GM_n=ef.get('4CH_good_medium',{}).get('n'),
+                A4C_poor_MAE=ef.get('4CH_poor',{}).get('mae'),
+                A4C_poor_n=ef.get('4CH_poor',{}).get('n'),
                 mean_views_MAE=ef['mean_views']['mae'], shape_MAE=ef.get('shape',{}).get('mae'),
                 GM_MAE=ef['both_good_or_medium']['mae'], GM_n=ef['both_good_or_medium']['n'],
                 poor_MAE=ef['any_poor']['mae'], poor_n=ef['any_poor']['n'],
@@ -126,7 +133,9 @@ def differences(name, groups):
                 yield record('paired views', group, key, groups[group][key])
     for view in ('2CH', '4CH'):
         for subset, stats in groups[view].items():
-            for key in ('single_view_mae', 'dice_pct'):
+            for key in ('single_view_mae', 'dice_pct', 'vs_same_weights_direct'):
+                if key not in stats:
+                    continue
                 yield record(view, subset, key, stats[key])
 
 

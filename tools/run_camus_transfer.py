@@ -91,7 +91,7 @@ def record(out, history, plot=False):
     fig, axes = plt.subplots(2, 2, figsize=(10,6), layout='constrained')
     best = min(history, key=lambda r:r['score'])['epoch']
     for ax, (keys, title) in zip(axes.flat, [
-            (['loss'], 'Training loss'), (['mae'], 'VAL EF MAE (pp), mean of views'),
+            (['loss'], 'Training loss'), (['mae'], 'VAL EF MAE (pp), primary readout'),
             (['macro','LV','MYO','LA'], 'VAL Dice (%), 112 px'), (['score'], 'VAL selection score (lower is better)')]):
         for key in keys:
             ax.plot([r['epoch'] for r in history], [r[key] for r in history], label=key)
@@ -194,8 +194,9 @@ def run(args, out, ckpt):
     if training.side != args.side or validation.side != args.side:
         raise ValueError('Cache resolution mismatch')
     geometry = fit_train(training) if args.biplane else None
+    mono_fit = [list(fit_train(training, view=i)) for i in (0, 1)] if args.single_view else None
     net = model(args.source, 'cuda', side=args.side, geometry=geometry, detail=args.detail,
-                align_tail=args.align_tail)
+                align_tail=args.align_tail, mono_fit=mono_fit)
     files = [Path(__file__), ROOT/'research_pipeline/camus_biplane.py', ROOT/'research_pipeline/camus_detail.py',
              ROOT/'research_pipeline/camus_augment.py']
     files += sorted((ROOT/'research_pipeline').glob('camus_transfer*.py'))
@@ -236,6 +237,12 @@ def run(args, out, ckpt):
                         input=f'stored half-cine; fit {args.side}; separate view states; L16; '
                               'repeat last for <16; otherwise right-align short tail using real overlap; '
                               'no extra recurrent steps; only new descriptors for EF, last <=64')
+    if args.single_view:
+        protocol.update(arm=protocol['arm']+'_mono', mono_fit=mono_fit,
+                        single_view='2CH,4CH: average raw view regressor with same-view shape; '
+                                    'mean_views always denotes the mean of the two raw regressors',
+                        loss='seg + (0.25 direct + 0.25 single-view fusion + 0.5 joint_biplane) / 20; '
+                             'smoothL1 beta=2; primary biplane calculation unchanged')
     if (out/'protocol.json').exists() and read(out/'protocol.json') != protocol:
         raise ValueError('Existing run differs; use a new tag')
     write_json(out/'protocol.json', protocol)
@@ -276,6 +283,7 @@ def main():
     p.add_argument('--detail', action='store_true', help='Refine segmentation on aligned 224-pixel images')
     p.add_argument('--regularize', action='store_true', help='Cine-consistent pose and gain augmentation on TRAIN')
     p.add_argument('--align-tail', action='store_true', help='Use real left context in the incomplete final block')
+    p.add_argument('--single-view', action='store_true', help='Also train a same-view EF estimate when the other view is absent')
     p.add_argument('--smoke', action='store_true', help='Development subset; never read TEST images or labels')
     args = p.parse_args()
     if not re.fullmatch('[a-zA-Z0-9_-]+', args.tag):
@@ -284,6 +292,8 @@ def main():
         p.error('--detail requires --side 112')
     if args.align_tail and args.sampling != 'native':
         p.error('--align-tail is only defined for native sampling')
+    if args.single_view and not args.biplane:
+        p.error('--single-view requires --biplane')
     name = args.tag + ('_smoke' if args.smoke else '')
     out, ckpt = args.output/'result'/name, args.output/'ckpt'/name
     with run_lock(out):

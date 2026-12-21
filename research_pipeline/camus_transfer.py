@@ -10,7 +10,7 @@ from torch.nn import functional as F
 from models.video_mae import flat_sinusoid
 from .ar_jm import load
 from .camus_augment import augment
-from .camus_biplane import biplane, pair_order
+from .camus_biplane import biplane, pair_order, single_view
 from .camus_detail import ContourDetail
 from .camus_transfer_data import VIEWS, resize
 
@@ -164,7 +164,7 @@ def adapt_grid(net, side):
     enc.patch_embed.num_patches = t*new*new
 
 
-def model(source, device, side=112, geometry=None, detail=False, align_tail=False):
+def model(source, device, side=112, geometry=None, detail=False, align_tail=False, mono_fit=None):
     net = load(source)
     net.align_tail = align_tail
     adapt_grid(net, side)
@@ -174,6 +174,10 @@ def model(source, device, side=112, geometry=None, detail=False, align_tail=Fals
     net.ef.history_type.requires_grad_(False)
     if geometry is not None:
         net.register_buffer('geometry', torch.tensor(geometry, dtype=torch.float32))
+    if mono_fit is not None:
+        if geometry is None:
+            raise ValueError('Single-view training is auxiliary to the biplane model')
+        net.register_buffer('mono_fit', torch.tensor(mono_fit, dtype=torch.float32))
     if detail:
         net.detail = ContourDetail()
     return net.to(device)
@@ -260,6 +264,10 @@ def losses(net, batch):
         mean = pred[order].view(-1,2).mean(1)
         paired = z.view(len(order), 2, 4, *z.shape[-2:])[order].flatten(0,1)
         fused = .5*(mean + biplane(paired, net.geometry))
+        if hasattr(net, 'mono_fit'):
+            views = torch.arange(len(order), device=z.device) % 2
+            mono = .5*(pred[order] + single_view(paired, net.mono_fit, views))
+            ef = .5*ef + .5*F.smooth_l1_loss(mono, labels[order], beta=2.)
         ef = .5*ef + .5*F.smooth_l1_loss(fused, labels[order][::2], beta=2.)
     seg = seg_loss(coarse, y)
     if extra:

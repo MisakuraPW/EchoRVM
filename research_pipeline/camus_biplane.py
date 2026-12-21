@@ -32,12 +32,24 @@ def change(masks):
     return 100 * (-torch.expm1(-log_r.abs().sum(1)))
 
 
-def fit_train(data):
+def single_change(masks):
+    """For one view, approximate the change of A^2/L without the opposite acquisition."""
+    if masks.ndim != 4 or masks.shape[1] != 2:
+        raise ValueError('Single-view geometry requires two endpoints per view')
+    return change(masks[:, None].expand(-1, 2, -1, -1, -1))
+
+
+def fit_train(data, view=None):
     """Derive the affine map once from TRAIN masks and EF. No model predictions or VAL."""
     if not data.paths or any(p.parent.name != 'training' for p in data.paths):
         raise ValueError('The biplane scale is fit on training patients only')
     masks = data.masks.reshape(-1, 2, 2, data.side, data.side)
-    x = torch.cat([change(block == 1) for block in masks.split(32)]).double()
+    if view not in (None, 0, 1):
+        raise ValueError('Expected 2CH or 4CH')
+    if view is None:
+        x = torch.cat([change(block == 1) for block in masks.split(32)]).double()
+    else:
+        x = torch.cat([single_change(block[:,view] == 1) for block in masks.split(32)]).double()
     y = data.labels[::2].double()
     if len(x) != len(y) or len(x) < 4 or not torch.equal(y, data.labels[1::2].double()):
         raise ValueError('Unpaired EF labels')
@@ -54,6 +66,16 @@ def biplane(logits, params):
     prob = logits.float().softmax(1)[:, 1].square()
     raw = change(prob.reshape(-1, 2, 2, *prob.shape[-2:]))
     return params[0]*raw + params[1]
+
+
+def single_view(logits, params, views):
+    """Use only the current view's predicted logits and its TRAIN fit, even for a singleton."""
+    if len(logits) != len(views)*2 or params.shape != (2, 2):
+        raise ValueError('Invalid view count or calibration')
+    prob = logits.float().softmax(1)[:, 1].square()
+    raw = single_change(prob.reshape(-1, 2, *prob.shape[-2:]))
+    slope, intercept = params[views].unbind(-1)
+    return slope*raw + intercept
 
 
 def pair_order(ids):

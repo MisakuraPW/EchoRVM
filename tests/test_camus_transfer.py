@@ -280,9 +280,45 @@ class TransferTests(unittest.TestCase):
         data = SimpleNamespace(masks=gt, labels=labels.repeat_interleave(2), side=40,
                                paths=[Path('training')/str(i) for i in range(len(gt))])
         np.testing.assert_allclose(bp.fit_train(data), [.8,3], atol=5e-5)
+        for view in (0,1):
+            np.testing.assert_allclose(bp.fit_train(data, view=view), [.8,3], atol=5e-5)
         data.paths[1] = Path('validation/fake')
         with self.assertRaises(ValueError):
             bp.fit_train(data)
+        with self.assertRaises(ValueError):
+            bp.fit_train(data, view=1)
+
+    def test_single_view_fusion_never_reads_the_other_acquisition(self):
+        logits = torch.randn(12, 4, 32, 32, requires_grad=True)
+        fit = torch.tensor([[.82,-1.], [.78,3.]])
+        views = torch.arange(6) % 2
+        group = bp.single_view(logits,fit,views)
+        lone = bp.single_view(logits[2:4],fit,views[1:2])
+        torch.testing.assert_close(lone, group[1:2])
+        group[1].backward()
+        self.assertFalse(logits.grad[:2].any() or logits.grad[4:].any())
+        self.assertTrue((logits.grad[2:4].flatten(1).norm(dim=1)>0).all())
+        with self.assertRaises(ValueError):
+            bp.single_view(logits[:2], fit, views)
+
+    def test_real_singleton_replay_uses_only_four_chamber(self):
+        net = nn.Module()
+        net.mono_fit = torch.tensor([[.75,1.], [.9,-2.]])
+        net.backbone, net.seg = Backbone(), FourClasses()
+        net.refiner, net.ef = Refiner(), TemporalEFReadout(384)
+        indices = []
+        def batch(ids):
+            indices.extend(ids)
+            return ids, torch.zeros(1,16,112,112), [16], None, None
+        data = SimpleNamespace(paths=[Path('validation')/str(i) for i in range(4)],
+                               labels=torch.zeros(4), detail=False,batch=batch)
+        rows = dict(single_predictions=np.zeros((2,2)), per_view=np.zeros((2,2)), ef=np.ones(2))
+        stats = compare.isolated_four_chamber(net,data,rows)
+        self.assertEqual(stats['n'], 2)
+        self.assertEqual(indices,[1,3])
+        data.paths[1] = Path('testing/other')
+        with self.assertRaisesRegex(ValueError,'validation only'):
+            compare.isolated_four_chamber(net, data, rows)
 
     def test_fused_ef_reaches_both_segmentations_and_regressor(self):
         net = nn.Module()
@@ -302,6 +338,11 @@ class TransferTests(unittest.TestCase):
             reordered = [ids[i] for i in perm], batch[1], None, batch[3][perm], y
             with patch.object(cr, 'forward', return_value=(pred[perm], z.view(4,2,4,32,32)[perm].flatten(0,1))):
                 torch.testing.assert_close(cr.losses(net, reordered)[2], ef)
+            net.register_buffer('mono_fit', torch.tensor([[.75,1.], [.9,-2.]]))
+            mono = cr.losses(net, batch)[2]
+            self.assertNotEqual(mono.detach().item(), ef.detach().item())
+            with patch.object(cr, 'forward', return_value=(pred[perm], z.view(4,2,4,32,32)[perm].flatten(0,1))):
+                torch.testing.assert_close(cr.losses(net, reordered)[2], mono)
 
     def test_native_distances_and_padding(self):
         a = np.zeros((15, 17), bool)

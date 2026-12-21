@@ -5,7 +5,7 @@ from torch.nn import functional as F
 from scipy.ndimage import binary_erosion
 from scipy.spatial import cKDTree
 
-from .camus_biplane import biplane
+from .camus_biplane import biplane, single_view
 from .camus_transfer import forward
 from .camus_transfer_data import CLASSES, VIEWS, fit_box
 
@@ -91,7 +91,16 @@ def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_
         raise RuntimeError('Nonfinite segmentation logits')
     labels = data.labels.cpu().numpy()[::2]
     pred = estimates.cpu().numpy().reshape(-1, 2)
-    ef = {v: regression(labels, pred[:, i]) for i, v in enumerate(VIEWS)}
+    per_view = pred
+    ef = {}
+    if hasattr(net, 'mono_fit'):
+        view_ids = torch.arange(n, device=outputs.device) % 2
+        mono = single_view(outputs.flatten(0,1), net.mono_fit, view_ids).cpu().numpy().reshape(-1,2)
+        per_view = .5*(pred + mono)
+        for i, v in enumerate(VIEWS):
+            ef[v+'_direct'] = regression(labels, pred[:, i])
+            ef[v+'_shape'] = regression(labels, mono[:, i])
+    ef.update({v: regression(labels, per_view[:, i]) for i, v in enumerate(VIEWS)})
     estimate = pred.mean(1)
     ef['mean_views'] = regression(labels, estimate)
     primary = 'mean_views'
@@ -103,7 +112,12 @@ def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_
         ef[primary] = regression(labels, estimate)
     if native:
         # Worst quality of the two views defines each patient stratum.
-        poor = np.array([str(q).lower() == 'poor' for q in data.qualities]).reshape(-1,2).any(1)
+        by_view = np.array([str(q).lower() == 'poor' for q in data.qualities]).reshape(-1,2)
+        for i,v in enumerate(VIEWS):
+            for key, use in [('good_medium', ~by_view[:,i]), ('poor',by_view[:,i])]:
+                if use.any():
+                    ef[v+'_'+key] = regression(labels[use], per_view[use, i])
+        poor = by_view.any(1)
         for key, use in [('both_good_or_medium', ~poor), ('any_poor', poor)]:
             if use.any():
                 ef[key] = regression(labels[use], estimate[use])
@@ -136,8 +150,11 @@ def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_
             validation_rows.update(
                 length=np.array(data.lengths).reshape(-1, 2), ef=labels,
                 mae=abs(estimate-labels), dice=dice.reshape(-1, 2, 2).mean(2)*100,
-                per_view=abs(pred-labels[:, None]),
+                per_view=abs(per_view-labels[:, None]),
                 poor=np.array([q.lower() == 'poor' for q in data.qualities]).reshape(-1, 2))
+            if hasattr(net, 'mono_fit'):
+                validation_rows.update(single_predictions=per_view,
+                                       single_direct_error=abs(pred-labels[:, None]))
             if reference_fit is not None:
                 reference = torch.tensor(reference_fit, dtype=torch.float32)
                 shape = biplane(outputs.flatten(0,1), reference).numpy()

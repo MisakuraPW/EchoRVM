@@ -11,7 +11,8 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.run_camus_transfer import OUT, SOURCE, T6_HASH, read, restore
 from research_pipeline.camus_transfer_data import DATA, patients, prepare
-from research_pipeline.camus_transfer import Cines, model
+from research_pipeline.camus_biplane import single_view
+from research_pipeline.camus_transfer import Cines, forward, model
 from research_pipeline.camus_transfer_metrics import evaluate
 from research_pipeline.artifacts import digest, file_hash, write_json
 
@@ -54,7 +55,32 @@ def compare(a, b):
                          ('good_medium', ~a['poor'][:,i]), ('poor',a['poor'][:,i])]:
             result[view][key] = dict(single_view_mae=paired(a['per_view'][:,i],b['per_view'][:,i],use),
                                      dice_pct=paired(a['dice'][:,i],b['dice'][:,i],use))
+            if 'single_direct_error' in b:
+                result[view][key]['vs_same_weights_direct'] = paired(
+                    b['single_direct_error'][:,i], b['per_view'][:,i], use)
     return result
+
+
+@torch.inference_mode()
+def isolated_four_chamber(net, data, rows):
+    """No opposite-view image enters these 4CH model calls. Export only aggregate diagnostics."""
+    if any(p.parent.name != 'validation' for p in data.paths):
+        raise ValueError('Single-view replay is validation only')
+    net.eval()
+    predictions = []
+    view = torch.ones(1, device=data.labels.device, dtype=torch.long)
+    for j in range(1, len(data.paths), 2):
+        _, x, lengths, _, _, *extra = data.batch([j])
+        with torch.autocast('cuda',dtype=torch.bfloat16,enabled=x.is_cuda):
+            direct, logits = forward(net,x,lengths)
+            if data.detail:
+                logits = net.detail(extra[0],logits)
+        predictions.append(.5*(direct + single_view(logits,net.mono_fit,view)))
+    pred = torch.cat(predictions).cpu().numpy()
+    err = abs(pred-rows['single_predictions'][:,1])
+    return dict(n=len(pred), isolated_mae=float(abs(pred-rows['ef']).mean()),
+                batch_mae=float(rows['per_view'][:,1].mean()), max_abs_diff=float(err.max()),
+                mean_abs_diff=float(err.mean()))
 
 
 def replay(args, tag, reference_fit=None):
@@ -70,11 +96,13 @@ def replay(args, tag, reference_fit=None):
     if len(paths) != 100:
         raise ValueError('Not all validation views are present')
     net = model(args.source, 'cuda', side=side, geometry=protocol.get('geometry_fit'), detail=detail,
-                align_tail=protocol.get('align_tail', False))
+                align_tail=protocol.get('align_tail', False), mono_fit=protocol.get('mono_fit'))
     lock = restore(net, args.output/'ckpt'/tag, out, protocol)
     rows = {}
     metrics = evaluate(net, data, read(out/'runtime.json')['micro'], native=True,
                        validation_rows=rows, reference_fit=reference_fit)
+    if hasattr(net, 'mono_fit'):
+        rows['standalone'] = isolated_four_chamber(net, data, rows)
     prev = read(out/'validation.json')
     for actual, expected in [(metrics['score'],lock['score']),
                              (metrics['native']['all']['macro']['dice_pct'],
@@ -122,6 +150,8 @@ def main():
         if configs[tag].get('side',112) != side or tuple(configs[tag].get('geometry_fit',[])) != ref:
             control = {k:v for k,v in baseline.items() if k != 'transfer_only'}
         report['arms'][tag] = dict(sha256=candidate_sha, paired=compare(control,rows))
+        if 'standalone' in rows:
+            report['arms'][tag]['standalone_4CH'] = rows['standalone']
         if args.paired_control and tag in args.paired_control:
             retained[tag] = rows
     if args.paired_control:
