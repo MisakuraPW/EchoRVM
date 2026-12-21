@@ -120,6 +120,12 @@ class ForwardTemporalMAE(FinalTemporalMAE):
         return 2 if getattr(self,'trend_slot',False) else super().memory_slots
 
     def reconstruction_mask(self,batch,device,clip_index,order,*,asymmetric=True):
+        if hasattr(self, 'efov_blank'):
+            # TRAIN-only template. Partition the permutation, never the token grid.
+            if order is None:
+                order = torch.rand(batch, 196, device=device).argsort(-1)
+            rank = self.efov_blank[order].to(torch.int8).argsort(dim=1, stable=True)
+            order = order.gather(1, rank)
         if not self.anchor_tube:
             return super().reconstruction_mask(batch,device,clip_index,order,asymmetric=asymmetric)
         if not 0<=clip_index<4:
