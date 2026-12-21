@@ -115,6 +115,18 @@ def replay(args, tag, reference_fit=None):
     return rows, lock['sha256'], metrics['quality']
 
 
+def control_pairs(groups, candidates):
+    pairs = []
+    for group in groups:
+        if (len(group) < 2 or len(set(group)) != len(group)
+                or not set(group).issubset(candidates)):
+            raise ValueError('Paired control must identify distinct candidates')
+        pairs.extend((group[0], target) for target in group[1:])
+    if len(set(pairs)) != len(pairs):
+        raise ValueError('Duplicate paired contrast')
+    return pairs
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--baseline', required=True)
@@ -123,17 +135,15 @@ def main():
     p.add_argument('--source', type=Path, default=SOURCE)
     p.add_argument('--output', type=Path, default=OUT)
     p.add_argument('--name', required=True)
-    p.add_argument('--paired-control', nargs='+', metavar='TAG',
-                   help='First candidate is the reference for the other named candidates')
+    p.add_argument('--paired-control', nargs='+', metavar='TAG', action='append', default=[],
+                   help='First candidate is the reference for the other named candidates; repeat for more controls')
     args = p.parse_args()
     if not all(re.fullmatch('[A-Za-z0-9_-]+', v) for v in (args.name, args.baseline, *args.candidate)):
         p.error('Invalid tag')
     if file_hash(args.source) != T6_HASH:
         raise ValueError('Source mismatch')
-    if args.paired_control and (len(args.paired_control)<2 or
-                                len(set(args.paired_control)) != len(args.paired_control) or
-                                not set(args.paired_control).issubset(args.candidate)):
-        raise ValueError('Paired control must identify distinct candidates')
+    contrasts = control_pairs(args.paired_control, args.candidate)
+    needed = {tag for pair in contrasts for tag in pair}
     torch.set_num_threads(2)
     torch.backends.cuda.matmul.allow_tf32 = True
     dest = args.output/'comparisons'/f'{args.name}.json'
@@ -159,12 +169,12 @@ def main():
         report['arms'][tag] = dict(sha256=candidate_sha, paired=compare(control,rows),quality=quality)
         if 'standalone' in rows:
             report['arms'][tag]['standalone_4CH'] = rows['standalone']
-        if args.paired_control and tag in args.paired_control:
+        if tag in needed:
             retained[tag] = rows
-    if args.paired_control:
-        source, *others = args.paired_control
+    if contrasts:
         report['contrasts'] = [dict(baseline=source, candidate=target,
-                                    paired=compare(retained[source],retained[target])) for target in others]
+                                    paired=compare(retained[source],retained[target]))
+                               for source,target in contrasts]
     write_json(dest,report)
     print(dest,file_hash(dest),flush=True)
 

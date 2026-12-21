@@ -331,6 +331,15 @@ class TransferTests(unittest.TestCase):
         torch.testing.assert_close(bp.change(reverse), ref)
         torch.testing.assert_close(bp.change(masks[:,:,[0,0]]), torch.zeros(4))
 
+    def test_validation_controls_can_share_a_combined_candidate(self):
+        arms = ['a','b','both']
+        combos = [['a','b','both'],['b','both']]
+        self.assertEqual(compare.control_pairs(combos,arms),[('a','b'),('a','both'),('b','both')])
+        self.assertEqual(compare.control_pairs([],arms),[])
+        for invalid in [[['a']], [['a','a']], [['a','c']], combos + [['a','b']]]:
+            with self.assertRaises(ValueError):
+                compare.control_pairs(invalid,arms)
+
     def test_validation_comparison_conserves_patients(self):
         a = dict(length=np.array([[16,21],[17,18],[10,11],[19,25]]), poor=np.zeros((4,2),bool),
                  dice=np.full((4,2),90.), ef=np.array([50,45,40,61]), mae=np.arange(4.),
