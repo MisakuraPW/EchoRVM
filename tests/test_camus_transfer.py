@@ -18,6 +18,7 @@ from research_pipeline import camus_transfer_metrics as metrics
 from research_pipeline.ar_jf import Refiner
 from tests.test_ar_jm import Backbone
 from tools import compare_camus_val as compare
+from tools import confirm_camus_transfer as confirm
 from tools import eval_camus_quality as quality
 from tools import report_camus_transfer as summary
 from tools import run_camus_transfer as runner
@@ -732,6 +733,37 @@ class TransferTests(unittest.TestCase):
         self.assertFalse(passes(4.69, 89.82))
         self.assertFalse(passes(5.11, 90.6))
         self.assertFalse(passes(4.99, 90.2))
+
+    def test_confirmation_requires_two_wins_in_the_same_metric(self):
+        ref = dict(EF_MAE=4.,mDice=91.,MYO=88.,A4C_MAE=5.)
+        def pair(d, ef=.04, myo=.1):
+            return ref, dict(ref,mDice=91.+d, EF_MAE=4.-ef, MYO=88.+myo)
+        lucky = confirm.assess([pair(.8),pair(-.02),pair(-.02)])
+        self.assertTrue(lucky['mean_change']['eligible'])
+        self.assertEqual(lucky['wins']['score_gain'],3)
+        self.assertFalse(lucky['promote'])
+        repeat = confirm.assess([pair(.32),pair(.35),pair(-.02)])
+        self.assertEqual(repeat['supported'],['dice_gain'])
+        self.assertTrue(repeat['promote'])
+        self.assertFalse(confirm.assess([pair(.3,myo=-.2)]*3)['promote'])
+        with self.assertRaises(ValueError):
+            confirm.assess([pair(.3)]*2)
+
+    def test_confirmation_is_val_only_and_rejects_changed_recipes_or_seeds(self):
+        ref = dict(EF_MAE=4.,mDice=91.,MYO=88.,A4C_MAE=5.)
+        arms = dict(W=dict(model='w',val=ref), V=dict(model='v',val=dict(ref, mDice=91.3)))
+        initial = dict(arms=arms,balanced=True,baseline='W',selected='V')
+        folders = [('w0','v0'),('w1','v1'),('w2','v2')]
+        def proto(path, file):
+            self.assertEqual(file,'protocol.json')
+            return dict(seed=int(path[-1]),code=path,arm=path[0])
+        with patch.object(confirm,'read',return_value=initial), patch.object(confirm,'file_hash',return_value='abc'), \
+                patch.object(confirm,'select',return_value=initial), patch.object(confirm,'checked',side_effect=proto):
+            self.assertEqual(confirm.confirm(None, folders)['checkpoint'],'v')
+            with self.assertRaisesRegex(ValueError,'seed was reused'):
+                confirm.confirm(None, [folders[0]]*3)
+            with self.assertRaisesRegex(ValueError,'Protocol changed'):
+                confirm.confirm(None, folders[:2]+[('w2','x2')])
 
     def test_balanced_selection_protects_both_tasks_and_wall(self):
         base = dict(EF_MAE=4.3, mDice=90.7, MYO=87.5, A4C_MAE=5.55)
