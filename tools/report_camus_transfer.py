@@ -193,6 +193,65 @@ def plot_intervals(path, lock, paired):
     plt.close(fig)
 
 
+def plot_training(out, runs, lock):
+    """Display a common post-warmup scale per metric, keeping every epoch in the table."""
+    import matplotlib
+    matplotlib.use('Agg')
+    from matplotlib import pyplot as plt
+    histories = {}
+    for name, folder in runs.items():
+        with (folder/'history.csv').open(encoding='utf-8-sig', newline='') as src:
+            history = list(csv.DictReader(src))
+        epochs = [int(r['epoch']) for r in history]
+        if epochs != list(range(1, lock['arms'][name]['trained']+1)):
+            raise ValueError('Non-contiguous CAMUS training trace')
+        histories[name] = [dict(method=name, locked=e == lock['arms'][name]['epoch'], **r)
+                           for e,r in zip(epochs,history)]
+    table(out/'all_epochs.csv', [r for history in histories.values() for r in history])
+    series = [('loss','Training loss'), ('mae','VAL EF MAE (pp)'),
+              ('macro','VAL mDice at 112 (%)'), ('score','VAL selection score')]
+    n = len(runs)
+    with plt.rc_context({'pdf.fonttype':42,'font.size':9,'axes.spines.top':False,
+                         'axes.spines.right':False,'axes.spines.left':False}):
+        fig, axes = plt.subplots(n,4,squeeze=False,sharex=True,sharey='col',figsize=(14,3.4+n*1.1))
+        fig.subplots_adjust(left=.198,right=.974,bottom=.105,top=.849,hspace=.43,wspace=.29)
+        fig.text(.035,.95,'CAMUS   |   Training and joint validation',size=18,weight='bold',color='#172b37')
+        fig.text(.035,.912,'Epochs 4-50 after warm-up. The orange diamond marks the same locked checkpoint across all four metrics.',
+                 size=11,color='#344b5b')
+        for i,(name,history) in enumerate(histories.items()):
+            series_rows = history[3:]
+            xs = [int(r['epoch']) for r in series_rows]
+            middle = sum(axes[i,0].get_position().intervaly)/2
+            chosen = name == lock['selected']
+            fig.text(.035,middle+.008,name,weight='bold',size=10.5,color='#172b37',va='center')
+            badge = 'Selected   |   ' if chosen else ''
+            fig.text(.035,middle-.013,badge+f"Epoch {lock['arms'][name]['epoch']} of {len(history)}",
+                     size=9,color='#354e60',va='center')
+            for j,(key,title) in enumerate(series):
+                ax = axes[i,j]
+                ys = [float(r[key]) for r in series_rows]
+                if i == 0:
+                    ax.set_title(title,loc='left',weight='bold',color='#182c38',pad=12)
+                ax.set_axisbelow(True)
+                ax.grid(axis='y',color='#d8e0e4',linewidth=.65)
+                ax.spines['bottom'].set_color('#b3bdc5')
+                ax.tick_params(length=0, pad=4,colors='#364c59',labelleft=True)
+                ax.locator_params(axis='y',nbins=3)
+                ax.plot(xs,ys,color='#12665e' if chosen else '#275883',lw=1.5)
+                for x,y,r in zip(xs,ys,series_rows):
+                    if r['locked']:
+                        ax.scatter(x,y,s=37,marker='D',c='#ae470c',edgecolors='white',linewidth=.7,zorder=4)
+                ax.set_xticks([4,10,20,30,40,50])
+                ax.set_xlim(3,51)
+                if i==n-1:
+                    ax.set_xlabel('Epoch',color='#364c59')
+        fig.text(.035,.027,'Raw epochs, no smoothing. Lines end at the last completed epoch. Full traces including warm-up: all_epochs.csv.',
+                 size=10,color='#344b5b')
+        fig.savefig(out/'training_overview.png',dpi=165)
+        fig.savefig(out/'training_overview.pdf')
+        plt.close(fig)
+
+
 def report(out, runs, lock, files):
     paired = {}
     relative = []
@@ -228,6 +287,8 @@ def report(out, runs, lock, files):
                              epochs_trained=selected['trained'], mean_epoch_s=selected['mean_s']))
     table(out/'metrics.csv',rows)
     table(out/'structures.csv',details)
+    if lock.get('balanced'):
+        plot_training(out,runs,lock)
     if paired:
         table(out/'val_paired.csv',changes+relative)
         plot_intervals(out,lock,paired)

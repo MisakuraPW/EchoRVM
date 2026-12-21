@@ -534,6 +534,25 @@ class TransferTests(unittest.TestCase):
             summary.plot_intervals(Path(tmp), lock, {'abc':rows})
             self.assertTrue((Path(tmp)/'val_changes.png').is_file())
 
+    def test_training_overview_exports_warmup_and_does_not_fill_stopped_epochs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            arms = {'a':dict(epoch=5,trained=6),'b':dict(epoch=4,trained=5)}
+            runs = {name:root/name for name in arms}
+            for name,folder in runs.items():
+                folder.mkdir()
+                summary.table(folder/'history.csv',[dict(epoch=i,loss=1/i,mae=4+i/10,macro=92-1/i,
+                                                         score=9+i/20) for i in range(1,arms[name]['trained']+1)])
+            lock = dict(arms=arms,selected='a')
+            summary.plot_training(root,runs,lock)
+            self.assertTrue((root/'training_overview.pdf').is_file())
+            raw = (root/'all_epochs.csv').read_text(encoding='utf-8-sig').splitlines()
+            self.assertEqual(len(raw),12)
+            self.assertEqual(sum('True' in line for line in raw),2)
+            arms['b']['trained'] = 8
+            with self.assertRaisesRegex(ValueError,'contiguous'):
+                summary.plot_training(root,runs,lock)
+
     def test_structure_report_preserves_phases_and_empty_surfaces(self):
         masks = np.zeros((10, 10), int)
         masks[2:4, 2:4], masks[4:6,3:6] = 1, 2
