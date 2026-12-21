@@ -43,12 +43,12 @@ def optimizer(net):
                              weight_decay=.01, fused=True)
 
 
-def train(net, opt, data, epoch, epochs, micro):
+def train(net, opt, data, epoch, epochs, micro, seed=SEED):
     net.train()
-    torch.manual_seed(SEED+epoch)
+    torch.manual_seed(seed+epoch)
     if data.pace_rng is not None:
-        data.pace_rng.manual_seed(SEED+1000+epoch)
-    rng = np.random.default_rng(SEED+epoch)
+        data.pace_rng.manual_seed(seed+1000+epoch)
+    rng = np.random.default_rng(seed+epoch)
     if hasattr(net, 'geometry'):
         if micro % 2:
             raise ValueError('A paired microbatch must contain both views')
@@ -130,7 +130,7 @@ def fit(args, net, train_set, val, ckpt, out, protocol):
     while len(history) < epochs and (not best or len(history)-best['epoch'] < protocol['patience']):
         epoch = len(history)+1
         start = time.monotonic()
-        (total, seg, ef), lr = train(net, opt, train_set, epoch, epochs, micro)
+        (total, seg, ef), lr = train(net, opt, train_set, epoch, epochs, micro, protocol['seed'])
         metrics = evaluate(net, val, micro)
         score = metrics['score']
         dice = metrics['segmentation112']
@@ -183,7 +183,7 @@ def run(args, out, ckpt):
         return
     if file_hash(args.source) != T6_HASH:
         raise ValueError('Expected the verified T6 bundle')
-    torch.manual_seed(SEED)
+    torch.manual_seed(args.seed)
     torch.set_num_threads(2)
     torch.backends.cuda.matmul.allow_tf32 = True
     cache = args.output/'cache/v1'
@@ -201,10 +201,11 @@ def run(args, out, ckpt):
                 align_tail=args.align_tail, mono_fit=mono_fit, view_detail=args.view_detail,
                 deep_detail=args.deep_detail, transverse=args.transverse)
     net.wall = args.wall
+    net.contraction = args.contraction
     files = [Path(__file__), ROOT/'research_pipeline/camus_biplane.py', ROOT/'research_pipeline/camus_detail.py',
              ROOT/'research_pipeline/camus_augment.py']
     files += sorted((ROOT/'research_pipeline').glob('camus_transfer*.py'))
-    protocol = dict(arm='T6_CAMUS_shared', source_sha256=T6_HASH, seed=SEED, smoke=args.smoke,
+    protocol = dict(arm='T6_CAMUS_shared', source_sha256=T6_HASH, seed=args.seed, smoke=args.smoke,
                     code={p.name:file_hash(p) for p in files}, split=digest(patients(args.data_root)),
                     dev=digest(training.stamps+validation.stamps), train_views=len(train_paths),
                     val_views=len(val_paths), epochs=1 if args.smoke else 50, patience=12,
@@ -266,6 +267,11 @@ def run(args, out, ckpt):
                         wall='TRAIN only; replace 25% of the CE term on each canvas with '
                              'mean binary CE in LV and LV+MYO edge bands, radius round(side/112); '
                              'no change to predictions or evaluation')
+    if args.contraction:
+        protocol.update(arm=protocol['arm']+'_contract',
+                        contraction='TRAIN only: add 0.15/20 * smoothL1(100 * signed change in log(A/L) '
+                                    'per acquisition, beta=2) on final predicted LV vs same-view labels; '
+                                    'skip empty targets. No test-time change.')
     if (out/'protocol.json').exists() and read(out/'protocol.json') != protocol:
         raise ValueError('Existing run differs; use a new tag')
     write_json(out/'protocol.json', protocol)
@@ -300,10 +306,12 @@ def main():
     p.add_argument('--data-root', type=Path, default=DATA)
     p.add_argument('--output', type=Path, default=OUT)
     p.add_argument('--tag', required=True)
+    p.add_argument('--seed', type=int, default=SEED, help='Initialization, training order, shifts and cadence')
     p.add_argument('--sampling', choices=('native', 'phase32'), default='native')
     p.add_argument('--side', type=int, choices=(112, 160), default=112)
     p.add_argument('--biplane', action='store_true', help='Train views as pairs and couple EF to predicted contours')
     p.add_argument('--transverse', action='store_true', help='Use A/L change in the paired EF readout')
+    p.add_argument('--contraction', action='store_true', help='Supervise each training view on its own change in LV width')
     p.add_argument('--detail', action='store_true', help='Refine segmentation on aligned 224-pixel images')
     p.add_argument('--view-detail', action='store_true', help='Separate only the final detail projection by view')
     p.add_argument('--deep-detail', action='store_true', help='Expand the endpoint refiner to 28 and 14 pixels')
@@ -316,6 +324,10 @@ def main():
     args = p.parse_args()
     if not re.fullmatch('[a-zA-Z0-9_-]+', args.tag):
         p.error('Invalid tag')
+    if not 0 <= args.seed < 2**32:
+        p.error('--seed must be an unsigned 32-bit integer')
+    if args.contraction and not args.transverse:
+        p.error('--contraction requires --transverse')
     if args.detail and args.side != 112:
         p.error('--detail requires --side 112')
     if (args.view_detail or args.deep_detail) and not args.detail:

@@ -8,14 +8,14 @@ import math
 import torch
 
 
-def change(masks, *, transverse=False):
-    """[patient, view, endpoint, height, width] -> one volume-change proxy in pp."""
-    if masks.ndim != 5 or masks.shape[1:3] != (2, 2):
-        raise ValueError('Expected two views and two endpoints for each patient')
+def log_change(masks, *, transverse=False):
+    """Signed change in stored frame order for each acquisition, before view fusion."""
+    if masks.ndim != 4 or masks.shape[1] != 2:
+        raise ValueError('Expected two endpoints per view')
     h, w = masks.shape[-2:]
     y = torch.linspace(-1, 1, h, device=masks.device)[:, None]
     x = torch.linspace(-1, 1, w, device=masks.device)[None, :]
-    m = masks.float().flatten(0, 2)
+    m = masks.float().flatten(0, 1)
     area = m.sum((-1, -2)).clamp_min(1.)
     weights = m/area[:, None, None]
     dx = x - (weights*x).sum((-1, -2), keepdim=True)
@@ -25,13 +25,36 @@ def change(masks, *, transverse=False):
     xy = (weights*dx*dy).sum((-1, -2))
     # Principal spread provides a rotation-invariant long-axis proxy.
     major = .5*(xx + yy + ((xx-yy).square()+4*xy.square()+1.e-12).sqrt())
-    length = major.clamp_min(1.e-5).sqrt().view(-1, 2, 2)
-    area = area.view(-1, 2, 2)
+    length = major.clamp_min(1.e-5).sqrt().view(-1, 2)
+    area = area.view(-1, 2)
     # A/L approximates transverse extent. The original A/sqrt(L) retains more
     # longitudinal shortening. All coordinate conversion constants cancel.
     exponent = 1. if transverse else .5
-    log_r = (area.log().diff(dim=-1) - exponent*length.log().diff(dim=-1)).squeeze(-1)
+    return (area.log().diff(dim=-1) - exponent*length.log().diff(dim=-1)).squeeze(-1)
+
+
+def change(masks, *, transverse=False):
+    """[patient, view, endpoint, height, width] -> one volume-change proxy in pp."""
+    if masks.ndim != 5 or masks.shape[1:3] != (2, 2):
+        raise ValueError('Expected two views and two endpoints for each patient')
+    log_r = log_change(masks.flatten(0, 1), transverse=transverse).view(-1, 2)
     return 100 * (-torch.expm1(-log_r.abs().sum(1)))
+
+
+def contraction_loss(logits, targets):
+    """Train each view on its own signed log-width change, not the patient's joint EF."""
+    if (logits.ndim != 4 or logits.shape[1] != 4 or len(logits) % 2 or
+            targets.shape != logits[:, 1].shape):
+        raise ValueError('Need matching pairs of CAMUS logits and target masks')
+    shape = (-1, 2, *targets.shape[-2:])
+    prob = logits.float().softmax(1)[:, 1].square().reshape(shape)
+    actual = (targets == 1).reshape(shape)
+    predicted = log_change(prob, transverse=True)
+    reference = log_change(actual, transverse=True)
+    valid = actual.flatten(2).any(-1).all(-1)
+    error = torch.nn.functional.smooth_l1_loss(
+        100*predicted, 100*reference, beta=2., reduction='none')
+    return (error*valid).sum()/valid.sum().clamp_min(1)
 
 
 def single_change(masks):

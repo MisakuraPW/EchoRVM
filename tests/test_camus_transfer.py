@@ -407,6 +407,46 @@ class TransferTests(unittest.TestCase):
             cr.from_protocol('t6','cpu',dict(transverse=True))
             self.assertTrue(build.call_args.kwargs['transverse'])
 
+    def test_contraction_detects_phase_error_hidden_by_joint_readout(self):
+        target = torch.zeros(4, 40, 40, dtype=torch.long)
+        target[::2, 3:37, 8:32] = 1
+        target[1::2, 3:37, 14:26] = 1
+        perm = [1,0,2,3]
+        correct = nn.functional.one_hot(target,4).permute(0,3,1,2).float()*12.
+        reversed_view = correct[perm]
+        torch.testing.assert_close(bp.biplane(correct, [1.,0.], transverse=True),
+                                   bp.biplane(reversed_view, [1.,0.], transverse=True))
+        self.assertLess(float(bp.contraction_loss(correct,target)), .001)
+        self.assertGreater(float(bp.contraction_loss(reversed_view,target)), 10.)
+        self.assertLess(float(bp.contraction_loss(reversed_view,target[perm])), .001)
+        with self.assertRaises(ValueError):
+            bp.contraction_loss(correct[:3],target[:3])
+
+    def test_contraction_uses_each_pair_and_skips_missing_labels(self):
+        logits = torch.randn(6,4,32,32,requires_grad=True)
+        target = torch.randint(4,(6,32,32))
+        target[3].zero_()
+        loss = bp.contraction_loss(logits,target)
+        keep = [4,5,0,1]
+        torch.testing.assert_close(loss,bp.contraction_loss(logits[keep],target[keep]))
+        loss.backward()
+        self.assertTrue(torch.isfinite(logits.grad).all())
+        self.assertTrue((logits.grad[keep].flatten(1).norm(dim=-1)>0).all())
+        self.assertFalse(logits.grad[2:4].any())
+
+    def test_contraction_uses_final_resolution_and_does_not_change_ef(self):
+        net = SimpleNamespace(geometry=torch.tensor([1.,0.]),transverse=True)
+        pred, coarse = torch.ones(2), torch.randn(4,4,16,16)
+        z = torch.randn(4,4,32,32,requires_grad=True)
+        target = torch.randint(4,(4,32,32))
+        batch = [0,1], torch.zeros(2,16,16,16), [16,16], torch.ones(2), torch.zeros(4,16,16), None, target
+        with patch.object(cr, 'forward', return_value=(pred,coarse)), patch.object(cr, 'refine', return_value=z):
+            original = cr.losses(net,batch)
+            net.contraction = True
+            trained = cr.losses(net,batch)
+        torch.testing.assert_close(trained[1:],original[1:])
+        torch.testing.assert_close(trained[0],original[0]+.15/20*bp.contraction_loss(z,target))
+
     def test_single_view_fusion_never_reads_the_other_acquisition(self):
         logits = torch.randn(12, 4, 32, 32, requires_grad=True)
         fit = torch.tensor([[.82,-1.], [.78,3.]])

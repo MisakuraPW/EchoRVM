@@ -10,7 +10,7 @@ from torch.nn import functional as F
 from models.video_mae import flat_sinusoid
 from .ar_jm import load
 from .camus_augment import augment
-from .camus_biplane import biplane, pair_order, single_view
+from .camus_biplane import biplane, contraction_loss, pair_order, single_view
 from .camus_detail import ContourDetail
 from .camus_transfer_data import VIEWS, resize
 
@@ -335,7 +335,11 @@ def losses(net, batch):
     seg = seg_loss(coarse, y, wall)
     if extra:
         seg = .25*seg + .75*seg_loss(z, extra[1], wall)
-    return torch.stack((seg + ef/20, seg, ef))
+    total = seg + ef/20
+    if getattr(net, 'contraction', False):
+        # Both endpoints are adjacent within a view, even after sorting by cine length.
+        total = total + (.15/20)*contraction_loss(z, extra[1] if extra else y)
+    return torch.stack((total, seg, ef))
 
 
 def probe(net, data, effective):
