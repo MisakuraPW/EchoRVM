@@ -383,6 +383,30 @@ class TransferTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cr.forward(net, x, n[::-1])
 
+    def test_balance_only_scales_direct_ef_feedback_to_backbone(self):
+        net = nn.Module()
+        net.backbone, net.seg = Backbone(), FourClasses()
+        net.refiner, net.ef = Refiner(), TemporalEFReadout(384)
+        net.ef.eval()
+        net.align_tail = True
+        x = torch.rand(2,32,112,112,requires_grad=True)
+
+        def measure():
+            pred, masks = cr.forward(net,x,[25,13])
+            direct, head = torch.autograd.grad(pred.sum(), (x,net.ef.norm.weight), retain_graph=True)
+            mask_grad, = torch.autograd.grad(masks[:,1].mean(),x)
+            return pred.detach(), masks.detach(), head, mask_grad, direct
+
+        original = measure()
+        net.balance_backbone = True
+        limited = measure()
+        self.assertGreater(float(original[-1].norm()), 0)
+        for before, after in zip(original[:-1],limited[:-1]):
+            torch.testing.assert_close(before, after, atol=0, rtol=0)
+        torch.testing.assert_close(limited[-1]*6,original[-1])
+        net.eval()
+        torch.testing.assert_close(measure()[-1], original[-1])
+
     def test_tail_context_does_not_add_ef_descriptors_or_recurrent_calls(self):
         calls = []
         class IdentityStream(nn.Module):

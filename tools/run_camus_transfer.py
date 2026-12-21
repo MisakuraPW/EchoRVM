@@ -203,6 +203,7 @@ def run(args, out, ckpt):
                 deep_detail=args.deep_detail, transverse=args.transverse, motion_detail=args.motion_detail,
                 token_detail=args.token_detail)
     net.wall = args.wall
+    net.balance_backbone = args.balance_backbone
     net.contraction = args.contraction
     if args.view_contrast:
         fits = [list(fit_train(training, view=i)) for i in (0, 1)]
@@ -256,6 +257,10 @@ def run(args, out, ckpt):
         protocol.update(arm=protocol['arm']+'_token', token_detail=True,
                         lateral='Endpoint features used by coarse mask decoder, normalized and projected '
                                 'by a zero-initialized linear map onto the aligned 14x14 detail grid')
+    if args.balance_backbone:
+        protocol.update(arm=protocol['arm']+'_balance',
+                        direct_ef_to_encoder='TRAIN only: 1/6 gradient at temporal readout input; '
+                                             'no scaling through masks or within the EF head')
     if args.area_targets:
         protocol.update(arm=protocol['arm']+'_area', area_targets=True,
                         occupancy='TRAIN only: native one-hot masks resized by INTER_AREA to 224; '
@@ -335,6 +340,7 @@ def main():
     p.add_argument('--transverse', action='store_true', help='Use A/L change in the paired EF readout')
     p.add_argument('--contraction', action='store_true', help='Supervise each training view on its own change in LV width')
     p.add_argument('--view-contrast', action='store_true', help='Explain paired EF differences using TRAIN silhouettes')
+    p.add_argument('--balance-backbone', action='store_true', help='Damp only direct EF gradients to the encoder')
     p.add_argument('--detail', action='store_true', help='Refine segmentation on aligned 224-pixel images')
     p.add_argument('--view-detail', action='store_true', help='Separate only the final detail projection by view')
     p.add_argument('--deep-detail', action='store_true', help='Expand the endpoint refiner to 28 and 14 pixels')

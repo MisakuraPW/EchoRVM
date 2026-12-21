@@ -309,7 +309,12 @@ def forward(net, x, lengths, *, return_planes=False):
             h = h.gather(1, pos.clamp_max(15)[:, :, None].expand(-1,-1,h.shape[-1]))
             h = h.masked_fill((pos >= 16)[:, :, None], 0.)
         chunks.append(F.pad(h, (0, 0, 0, 0, 0, count-k)))
-    pred = read_ef(net.ef, torch.cat(chunks, 1), ll)
+    sequence = torch.cat(chunks, 1)
+    if getattr(net, 'balance_backbone', False) and net.training:
+        # Preserve readout values and head gradients; damp only its feedback to the encoder.
+        fixed = sequence.detach()
+        sequence = fixed + (sequence - fixed) / 6
+    pred = read_ef(net.ef, sequence, ll)
     planes = torch.stack((start, torch.cat(ends[::-1])), 1).flatten(0, 1)
     logits = net.seg(planes, x.shape[-1]//8).float()
     # Keep the original frame-level LV boundary residual against the pooled non-LV logit.
