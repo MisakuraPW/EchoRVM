@@ -94,6 +94,7 @@ class Cines:
         if len(paths) % 2:
             raise ValueError('Unpaired views')
         self.labels = torch.tensor(labels, device=device)
+        self.direct_targets = None
         self.masks = torch.as_tensor(np.stack(masks), device=device)
         self.side = self.masks.shape[-1]
         self.detail = bool(frames2x)
@@ -373,11 +374,15 @@ def seg_loss(z, y, wall=False):
     return 1-dice.mean() + .3*ce
 
 
-def losses(net, batch):
+def losses(net, batch, *, direct_targets=None):
     ids, x, lengths, labels, y, *extra = batch
     with torch.autocast('cuda', dtype=torch.bfloat16, enabled=x.is_cuda):
         pred, coarse, z = predict(net, x, lengths, ids, extra[0] if extra else None)
-    ef = F.smooth_l1_loss(pred, labels, beta=2.)
+    if direct_targets is not None and not hasattr(net, 'geometry'):
+        raise ValueError('View-local targets need a paired EF objective')
+    # ids follow the actual length-sorted packing, not the patient draw order.
+    view_labels = labels if direct_targets is None else direct_targets[ids]
+    ef = F.smooth_l1_loss(pred, view_labels, beta=2.)
     if hasattr(net, 'geometry'):
         # Undo packing before coupling the two distinct acquisitions of each case.
         order = pair_order(ids)
@@ -424,7 +429,7 @@ def probe(net, data, effective):
                 if i == 1:
                     torch.cuda.synchronize()
                     start = time.monotonic()
-                loss = losses(net, data.batch(ids, True))[0]
+                loss = losses(net, data.batch(ids, True), direct_targets=data.direct_targets)[0]
                 loss.backward()
                 del loss
             torch.cuda.synchronize()

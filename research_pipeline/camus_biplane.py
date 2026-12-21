@@ -77,8 +77,12 @@ def fit_train(data, view=None, *, transverse=False):
         x = torch.cat([change(block == 1, transverse=transverse) for block in masks.split(32)]).double()
     else:
         x = torch.cat([single_change(block[:,view] == 1) for block in masks.split(32)]).double()
-    y = data.labels[::2].double()
-    if len(x) != len(y) or len(x) < 4 or not torch.equal(y, data.labels[1::2].double()):
+    return _fit_affine(x, data.labels)
+
+
+def _fit_affine(x, labels):
+    y = labels[::2].double()
+    if len(x) != len(y) or len(x) < 4 or not torch.equal(y, labels[1::2].double()):
         raise ValueError('Unpaired EF labels')
     xc = x-x.mean()
     slope = float((xc*(y-y.mean())).sum()/xc.square().sum())
@@ -86,6 +90,30 @@ def fit_train(data, view=None, *, transverse=False):
     if not math.isfinite(intercept) or not 0 < slope < 3:
         raise ValueError('Invalid training geometry fit')
     return round(slope, 6), round(intercept, 6)
+
+
+@torch.no_grad()
+def centered_view_targets(data):
+    """Assign view-local training targets whose within-patient mean is the measured EF."""
+    if not data.paths or any(p.parent.name != 'training' for p in data.paths):
+        raise ValueError('View targets require training cases only')
+    if len(data.masks) != len(data.labels) or len(data.labels) % 2:
+        raise ValueError('Need both acquisitions of every patient')
+    widths = []
+    for batch in data.masks.split(32):
+        masks = batch == 1
+        if not masks.flatten(2).any(-1).all():
+            raise ValueError('Empty endpoint in training geometry')
+        d = log_change(masks, transverse=True).double().abs()
+        widths.append(-100*torch.expm1(-2*d))
+    scores = torch.cat(widths).view(-1, 2)
+    fits = [_fit_affine(x, data.labels) for x in scores.unbind(1)]
+    a, b = scores.new_tensor(fits).unbind(1)
+    q = scores*a + b
+    targets = data.labels.view(-1, 2) + (q - q.mean(1, keepdim=True))
+    if not torch.isfinite(targets).all():
+        raise ValueError('Nonfinite view targets')
+    return targets.flatten().float(), [list(fit) for fit in fits]
 
 
 def biplane(logits, params, *, transverse=False):

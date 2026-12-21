@@ -620,6 +620,44 @@ class TransferTests(unittest.TestCase):
         torch.testing.assert_close(updated[1:],original[1:])
         torch.testing.assert_close(updated,run([3,2,0,1]))
 
+    def test_centered_targets_preserve_patient_ef_and_use_train_only(self):
+        gt = torch.zeros(12, 2, 48, 48)
+        gt[:,0,2:46,8:40] = 1
+        for i,width in enumerate([29,28,27,28,25,24,23,20,21,21,19,17]):
+            gt[i,1,4:42,8:8+width] = 1
+        ef = torch.tensor([20.,26.,39.,52.,59.,66.])
+        data = SimpleNamespace(paths=[Path('training')/str(i) for i in range(12)],
+                               masks=gt,labels=ef.repeat_interleave(2))
+        targets, fits = bp.centered_view_targets(data)
+        self.assertEqual(len(fits),2)
+        torch.testing.assert_close(targets.view(-1,2).mean(1),ef)
+        self.assertGreater(float((targets-data.labels).abs().max()),.1)
+        data.masks = gt.flip(1)
+        torch.testing.assert_close(bp.centered_view_targets(data)[0],targets)
+        data.masks[0,0] = 0
+        with self.assertRaisesRegex(ValueError,'Empty endpoint'):
+            bp.centered_view_targets(data)
+        data.paths[0] = Path('validation/x')
+        with self.assertRaisesRegex(ValueError,'training cases'):
+            bp.centered_view_targets(data)
+
+    def test_view_labels_change_only_direct_objective_after_packing(self):
+        net = SimpleNamespace(geometry=torch.tensor([1.,0.]))
+        ids = [5,0,4,1]
+        truth = torch.tensor([50.,40.,50.,40.])
+        targets = torch.tensor([36.,44.,0.,0.,55.,45.])
+        z = torch.randn(8,4,16,16)
+        pred = targets[ids].clone().requires_grad_()
+        batch = ids, torch.zeros(4), None, truth, torch.zeros(8,16,16)
+        with patch.object(cr,'forward',return_value=(pred,z)), \
+                patch.object(cr,'paired_shape',return_value=torch.tensor([40.,50.])):
+            original = cr.losses(net,batch)
+            adjusted = cr.losses(net,batch,direct_targets=targets)
+        self.assertGreater(float(original[2].detach()),0.)
+        self.assertEqual(float(adjusted[2].detach()),0.)
+        torch.testing.assert_close(original[1],adjusted[1])
+        self.assertNotIn('direct_targets',vars(net))
+
     def test_single_view_fusion_never_reads_the_other_acquisition(self):
         logits = torch.randn(12, 4, 32, 32, requires_grad=True)
         fit = torch.tensor([[.82,-1.], [.78,3.]])

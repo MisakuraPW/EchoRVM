@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from research_pipeline.artifacts import (digest, export_results, file_hash, mark_done,
                                          run_lock, verify_done, write_json)
-from research_pipeline.camus_biplane import fit_train
+from research_pipeline.camus_biplane import centered_view_targets, fit_train
 from research_pipeline.camus_transfer import Cines, losses, model, probe
 from research_pipeline.camus_transfer_data import DATA, prepare, patients
 from research_pipeline.camus_transfer_metrics import evaluate
@@ -67,7 +67,7 @@ def train(net, opt, data, epoch, epochs, micro, seed=SEED):
             group['lr'] = RATES[group['group']]*scale
         opt.zero_grad(set_to_none=True)
         for j in range(step*BATCH, (step+1)*BATCH, micro):
-            values = losses(net, data.batch(order[j:j+micro], True))
+            values = losses(net, data.batch(order[j:j+micro], True), direct_targets=data.direct_targets)
             (values[0]*(micro/BATCH)).backward()
             meter += values.detach()*micro
         norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=True)
@@ -197,6 +197,8 @@ def run(args, out, ckpt):
     if training.side != args.side or validation.side != args.side:
         raise ValueError('Cache resolution mismatch')
     geometry = fit_train(training, transverse=args.transverse) if args.biplane else None
+    if args.centered_views:
+        training.direct_targets, centered_fits = centered_view_targets(training)
     mono_fit = [list(fit_train(training, view=i)) for i in (0, 1)] if args.single_view else None
     net = model(args.source, 'cuda', side=args.side, geometry=geometry, detail=args.detail,
                 align_tail=args.align_tail, mono_fit=mono_fit, view_detail=args.view_detail,
@@ -257,6 +259,11 @@ def run(args, out, ckpt):
         protocol.update(arm=protocol['arm']+'_token', token_detail=True,
                         lateral='Endpoint features used by coarse mask decoder, normalized and projected '
                                 'by a zero-initialized linear map onto the aligned 14x14 detail grid')
+    if args.centered_views:
+        protocol.update(arm=protocol['arm']+'_centered', centered_fits=centered_fits,
+                        centered_views='TRAIN direct labels only: EF + q_view - mean(q), '
+                                       'q=affine(100*(1-exp(-2*abs(dlog(A/L))))) from TRAIN LV masks. '
+                                       'Fused target, evaluation labels and inference unchanged.')
     if args.balance_backbone:
         protocol.update(arm=protocol['arm']+'_balance',
                         direct_ef_to_encoder='TRAIN only: 1/6 gradient at temporal readout input; '
@@ -340,6 +347,7 @@ def main():
     p.add_argument('--transverse', action='store_true', help='Use A/L change in the paired EF readout')
     p.add_argument('--contraction', action='store_true', help='Supervise each training view on its own change in LV width')
     p.add_argument('--view-contrast', action='store_true', help='Explain paired EF differences using TRAIN silhouettes')
+    p.add_argument('--centered-views', action='store_true', help='Train direct view contributions with a fixed patient mean')
     p.add_argument('--balance-backbone', action='store_true', help='Damp only direct EF gradients to the encoder')
     p.add_argument('--detail', action='store_true', help='Refine segmentation on aligned 224-pixel images')
     p.add_argument('--view-detail', action='store_true', help='Separate only the final detail projection by view')
@@ -362,6 +370,8 @@ def main():
         p.error('--contraction requires --transverse')
     if args.view_contrast and not args.biplane:
         p.error('--view-contrast requires --biplane')
+    if args.centered_views and (not args.transverse or args.single_view or args.view_contrast or args.regularize):
+        p.error('--centered-views requires --transverse without --single-view, --view-contrast or --regularize')
     if args.detail and args.side != 112:
         p.error('--detail requires --side 112')
     if (args.view_detail or args.deep_detail) and not args.detail:
