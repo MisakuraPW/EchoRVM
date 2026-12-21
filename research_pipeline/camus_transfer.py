@@ -11,7 +11,7 @@ from models.video_mae import flat_sinusoid
 from .ar_jm import load
 from .camus_augment import augment
 from .camus_biplane import biplane, contraction_loss, pair_order, single_view
-from .camus_detail import ContourDetail
+from .camus_detail import ContourDetail, local_motion
 from .camus_transfer_data import VIEWS, resize
 
 
@@ -182,7 +182,9 @@ def adapt_grid(net, side):
 
 
 def model(source, device, side=112, geometry=None, detail=False, align_tail=False, mono_fit=None,
-          view_detail=False, deep_detail=False, transverse=False):
+          view_detail=False, deep_detail=False, transverse=False, motion_detail=False):
+    if motion_detail and not (detail and align_tail):
+        raise ValueError('Local motion requires aligned endpoint clips and a detail head')
     if (view_detail or deep_detail) and not detail:
         raise ValueError('View-specific or deep output requires the detail head')
     if transverse and geometry is None:
@@ -202,7 +204,7 @@ def model(source, device, side=112, geometry=None, detail=False, align_tail=Fals
             raise ValueError('Single-view training is auxiliary to the biplane model')
         net.register_buffer('mono_fit', torch.tensor(mono_fit, dtype=torch.float32))
     if detail:
-        net.detail = ContourDetail(view_detail=view_detail, deep=deep_detail)
+        net.detail = ContourDetail(view_detail=view_detail, deep=deep_detail, motion=motion_detail)
     return net.to(device)
 
 
@@ -210,19 +212,25 @@ def from_protocol(source, device, protocol):
     return model(source, device, side=protocol.get('side',112), geometry=protocol.get('geometry_fit'),
                  detail=protocol.get('detail',False), align_tail=protocol.get('align_tail',False),
                  mono_fit=protocol.get('mono_fit'), view_detail=protocol.get('view_detail',False),
-                 deep_detail=protocol.get('deep_detail',False), transverse=protocol.get('transverse',False))
+                 deep_detail=protocol.get('deep_detail',False), transverse=protocol.get('transverse',False),
+                 motion_detail=protocol.get('motion_detail',False))
 
 
 def paired_shape(net, logits):
     return biplane(logits, net.geometry, transverse=getattr(net,'transverse',False))
 
 
-def refine(net, image, coarse, ids):
-    if not getattr(net.detail, 'view_detail', False):
+def refine(net, image, coarse, ids, video=None, lengths=None):
+    motion = None
+    if hasattr(net.detail, 'motion'):
+        if video is None or lengths is None or len(video) != len(ids):
+            raise ValueError('Missing cines for local motion')
+        motion = local_motion(video, lengths)
+    if not getattr(net.detail, 'view_detail', False) and motion is None:
         return net.detail(image, coarse)
     # Cines checks 2CH,4CH pairs on disk, but length sorting mixes them in a batch.
     views = torch.as_tensor(ids, device=coarse.device).remainder(2).repeat_interleave(2)
-    return net.detail(image, coarse, views)
+    return net.detail(image, coarse, views, motion)
 
 
 def read_ef(head, sequence, lengths):
@@ -318,7 +326,7 @@ def losses(net, batch):
     ids, x, lengths, labels, y, *extra = batch
     with torch.autocast('cuda', dtype=torch.bfloat16, enabled=x.is_cuda):
         pred, coarse = forward(net, x, lengths)
-        z = refine(net, extra[0], coarse, ids) if extra else coarse
+        z = refine(net, extra[0], coarse, ids, x, lengths) if extra else coarse
     ef = F.smooth_l1_loss(pred, labels, beta=2.)
     if hasattr(net, 'geometry'):
         # Undo packing before coupling the two distinct acquisitions of each case.

@@ -205,6 +205,51 @@ class TransferTests(unittest.TestCase):
             cr.from_protocol('t6','cpu',dict(detail=True,deep_detail=True))
             self.assertTrue(build.call_args.kwargs['deep_detail'])
 
+    def test_endpoint_motion_keeps_actual_local_frames_only(self):
+        x = torch.rand(4,48,12,12)
+        lengths = [35,17,16,7]
+        expected = []
+        for record, length in zip(x, lengths):
+            for block, pos in [(record[:min(length,16)],0), (record[max(0,length-16):length],-1)]:
+                expected.append(torch.stack([block[pos]-block.mean(0), block.std(0,unbiased=False)]))
+            record[length:] = float('nan')
+        out = cr.local_motion(x,lengths)
+        torch.testing.assert_close(out,torch.stack(expected))
+        x[0,16:19] = 200
+        torch.testing.assert_close(out,cr.local_motion(x,lengths))
+        torch.testing.assert_close(out[-2:],cr.local_motion(x[-1:,:7],[7]))
+        torch.testing.assert_close(out[[1,0]],cr.local_motion(x[:1,:35].flip(1),[35]))
+        with self.assertRaises(ValueError):
+            cr.local_motion(x[:1], [50])
+
+    def test_motion_residual_is_identity_at_init_and_trainable_per_cine(self):
+        net = nn.Module()
+        net.detail = cr.ContourDetail(deep=True,view_detail=True,motion=True)
+        low = torch.randn(4,4,16,16)
+        img = torch.rand(4,32,32)
+        x = torch.rand(2,32,16,16,requires_grad=True)
+        with torch.no_grad():
+            net.detail.exit[-1].weight.normal_()
+        z = cr.refine(net,img,low,[3,0],x,[25,11])
+        torch.testing.assert_close(z,cr.refine(net,img,low,[3,0],x.detach().flip(1),[25,11]))
+        z.mean().backward()
+        self.assertGreater(float(net.detail.motion[-1].weight.grad.norm()),0.)
+        with torch.no_grad():
+            net.detail.motion[-1].weight.normal_()
+        x.grad = None
+        z = cr.refine(net,img,low,[3,0],x,[25,11])
+        z[0].square().mean().backward()
+        self.assertTrue(torch.isfinite(x.grad).all())
+        self.assertGreater(float(x.grad[0,:16].norm()),0.)
+        self.assertFalse(x.grad[0,16:].any() or x.grad[1].any())
+        torch.testing.assert_close(z[:2],cr.refine(net,img[:2],low[:2],[3],x[:1],[25]),
+                                   rtol=1e-4,atol=2e-5)
+        with self.assertRaises(ValueError):
+            cr.refine(net,img,low,[3,0])
+        with patch.object(cr, 'model') as build:
+            cr.from_protocol('t6','cpu',dict(detail=True,align_tail=True,motion_detail=True))
+            self.assertTrue(build.call_args.kwargs['motion_detail'])
+
     def test_detail_original_grid_letterbox(self):
         # Odd letterbox width must be scaled, not recomputed and rounded a second time.
         src = np.zeros((2,173,237), np.uint8)

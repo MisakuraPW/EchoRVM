@@ -11,9 +11,28 @@ def block(cin, cout, stride=1):
                          nn.GroupNorm(4, cout), nn.SiLU())
 
 
+def local_motion(video, lengths):
+    """Target-minus-mean and temporal spread in the two observed endpoint clips."""
+    if (video.ndim != 4 or len(lengths) != len(video) or not lengths or
+            min(lengths) < 2 or max(lengths) > video.shape[1]):
+        raise ValueError('Invalid endpoint clip lengths')
+    n = torch.as_tensor(lengths, device=video.device)
+    t = torch.arange(16, device=video.device)
+    start = torch.stack((torch.zeros_like(n), (n-16).clamp_min(0)), 1)
+    indices = start[..., None] + t
+    row = torch.arange(len(n), device=video.device)
+    valid = (indices < n[:, None, None])[..., None, None]
+    frames = video[row[:, None, None], indices.clamp_max(video.shape[1]-1)].float()
+    count = n.clamp_max(16)[:, None, None, None]
+    mean = frames.masked_fill(~valid, 0.).sum(2)/count
+    variance = (frames - mean[:, :, None]).masked_fill(~valid, 0.).square().sum(2)/count
+    target = torch.stack((video[:, 0], video[row, n-1]), 1)
+    return torch.stack((target-mean, variance.sqrt()), 2).flatten(0, 1)
+
+
 class ContourDetail(nn.Module):
     """Lift the CR prediction to the original frame's 2x canvas and learn its residual."""
-    def __init__(self, view_detail=False, deep=False):
+    def __init__(self, view_detail=False, deep=False, motion=False):
         super().__init__()
         self.fine = block(6, 12)
         self.mid = block(12, 20, 2)
@@ -29,8 +48,13 @@ class ContourDetail(nn.Module):
             self.whole = block(48, 64, 2)
             self.restore_half = block(112, 48)
             self.restore_context = block(80, 32)
+        if motion:
+            self.motion = nn.Sequential(nn.Conv2d(2, 12, 3, padding=1, bias=False),
+                                        nn.GroupNorm(4, 12), nn.SiLU(),
+                                        nn.Conv2d(12, 20, 1, bias=False))
+            nn.init.zeros_(self.motion[-1].weight)
 
-    def forward(self, image, coarse, views=None):
+    def forward(self, image, coarse, views=None, motion=None):
         if image.shape != (len(coarse), 2*coarse.shape[-2], 2*coarse.shape[-1]):
             raise ValueError('Expected a 2x frame per segmentation request')
         def up(x):
@@ -40,6 +64,10 @@ class ContourDetail(nn.Module):
         local = image - F.avg_pool2d(image, 9, 1, 4, count_include_pad=False)
         fine = self.fine(torch.cat((image, local, base.softmax(1)), 1))
         mid = self.mid(fine)
+        if hasattr(self, 'motion'):
+            if motion is None or motion.shape != (len(mid), 2, *mid.shape[-2:]):
+                raise ValueError('Missing aligned motion maps')
+            mid = mid + self.motion(motion)
         context = self.context(mid)
         if hasattr(self, 'whole'):
             half = self.reduce_context(context)

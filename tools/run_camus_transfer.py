@@ -199,7 +199,7 @@ def run(args, out, ckpt):
     mono_fit = [list(fit_train(training, view=i)) for i in (0, 1)] if args.single_view else None
     net = model(args.source, 'cuda', side=args.side, geometry=geometry, detail=args.detail,
                 align_tail=args.align_tail, mono_fit=mono_fit, view_detail=args.view_detail,
-                deep_detail=args.deep_detail, transverse=args.transverse)
+                deep_detail=args.deep_detail, transverse=args.transverse, motion_detail=args.motion_detail)
     net.wall = args.wall
     net.contraction = args.contraction
     files = [Path(__file__), ROOT/'research_pipeline/camus_biplane.py', ROOT/'research_pipeline/camus_detail.py',
@@ -243,6 +243,10 @@ def run(args, out, ckpt):
     if args.deep_detail:
         protocol.update(arm=protocol['arm']+'_deep', deep_detail=True,
                         detail_context='Two extra skip scales at 28 and 14 on endpoint images only')
+    if args.motion_detail:
+        protocol.update(arm=protocol['arm']+'_motion', motion_detail=True,
+                        motion_input='Residual at 112 grid: endpoint minus local mean and population std '
+                                     'over min(length,16) real frames of the corresponding endpoint clip')
     if args.pace:
         protocol.update(arm=protocol['arm']+'_pace',
                         pace='TRAIN only: nearest frame at t+c*t*(last-t)/last, c uniform [-.4,.4]; '
@@ -315,6 +319,7 @@ def main():
     p.add_argument('--detail', action='store_true', help='Refine segmentation on aligned 224-pixel images')
     p.add_argument('--view-detail', action='store_true', help='Separate only the final detail projection by view')
     p.add_argument('--deep-detail', action='store_true', help='Expand the endpoint refiner to 28 and 14 pixels')
+    p.add_argument('--motion-detail', action='store_true', help='Condition detail on motion within the observed clip')
     p.add_argument('--regularize', action='store_true', help='Cine-consistent pose and gain augmentation on TRAIN')
     p.add_argument('--pace', action='store_true', help='Vary the interior frame cadence on TRAIN only')
     p.add_argument('--align-tail', action='store_true', help='Use real left context in the incomplete final block')
@@ -332,6 +337,8 @@ def main():
         p.error('--detail requires --side 112')
     if (args.view_detail or args.deep_detail) and not args.detail:
         p.error('--view-detail and --deep-detail require --detail')
+    if args.motion_detail and not (args.detail and args.align_tail):
+        p.error('--motion-detail requires --detail and --align-tail')
     if args.align_tail and args.sampling != 'native':
         p.error('--align-tail is only defined for native sampling')
     if args.pace and args.sampling != 'native':

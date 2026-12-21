@@ -165,7 +165,7 @@ def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=x.is_cuda):
             ef, logits = forward(net, x, lengths)
             if data.detail:
-                logits = refine(net, extra[0], logits, ids)
+                logits = refine(net, extra[0], logits, ids, x, lengths)
         estimates[ids] = ef
         outputs[ids] = logits.view(-1, 2, 4, side, side)
     if not torch.isfinite(outputs).all():

@@ -77,7 +77,7 @@ def isolated_four_chamber(net, data, rows):
         with torch.autocast('cuda',dtype=torch.bfloat16,enabled=x.is_cuda):
             direct, logits = forward(net,x,lengths)
             if data.detail:
-                logits = refine(net, extra[0], logits, [j])
+                logits = refine(net, extra[0], logits, [j], x, lengths)
         predictions.append(.5*(direct + single_view(logits,net.mono_fit,view)))
     pred = torch.cat(predictions).cpu().numpy()
     err = abs(pred-rows['single_predictions'][:,1])

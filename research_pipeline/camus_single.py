@@ -44,7 +44,7 @@ def isolated(net, data, fit):
             with torch.autocast('cuda',dtype=torch.bfloat16,enabled=x.is_cuda):
                 direct, logits = forward(net,x,lengths)
                 if data.detail:
-                    logits = refine(net,extra[0],logits,[j])
+                    logits = refine(net,extra[0],logits,[j],x,lengths)
             shape = single_view(logits,fit,view_id)
             preds.append(torch.stack((direct,shape),1))
             grades.append(data.qualities[j])
