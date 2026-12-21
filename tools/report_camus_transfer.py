@@ -157,17 +157,21 @@ def plot_intervals(path, lock, paired):
     matplotlib.use('Agg')
     from matplotlib import pyplot as plt
     names = [k for k in lock['arms'] if k != lock['baseline']]
-    fig, axes = plt.subplots(1,2,figsize=(11.4,3.15+.52*len(names)))
+    panels = [('mae','Reduction in EF MAE (pp)',-1), ('dice_pct','Increase in native mDice (pp)',1)]
+    if lock.get('balanced'):
+        panels = [('mae','Paired EF MAE',-1), ('4CH','4CH EF MAE',-1),
+                  ('dice_pct','Macro Dice',1), ('MYO','Myocardium Dice',1)]
+    fig, axes = plt.subplots(1,len(panels),figsize=(14.8 if len(panels)>2 else 11.4,3.15+.52*len(names)))
     fig.subplots_adjust(left=.17,right=.968,bottom=.26,top=.75,wspace=.31)
     fig.text(.04,.917,'CAMUS   |   Paired validation changes',size=16,weight='bold',color='#172b37')
-    fig.text(.04,.851,'50 patients, same source videos. Positive values favor the candidate.',size=11)
-    for j, (ax, key, title, sign) in enumerate(zip(
-            axes, ['mae','dice_pct'], ['Reduction in EF MAE (pp)','Increase in native mDice (pp)'], [-1,1])):
+    fig.text(.04,.851,'50 patients. Gains in percentage points: lower MAE or higher Dice is shown to the right.',size=11)
+    for j, (ax, (key, title, sign)) in enumerate(zip(axes, panels)):
         ax.axvline(0,color='#5b6771',ls='--',lw=1)
         ax.set_title(title,loc='left',fontsize=11,pad=9)
         limit = .05
         for i,name in enumerate(names):
-            v = paired[lock['arms'][name]['model']]['all'][key]
+            group = paired[lock['arms'][name]['model']]
+            v = group['4CH']['all']['single_view_mae'] if key=='4CH' else group['all'][key]
             lo,hi = sorted(sign*t for t in v['ci95'])
             d = sign*v['delta']
             limit = max(limit,abs(lo),abs(hi))
@@ -254,6 +258,12 @@ def plot_quality(out, lock, rows):
     from matplotlib import pyplot as plt
     from matplotlib.patches import Rectangle
     base, selected = lock['baseline'], lock['selected']
+    # A retained baseline should not generate an empty comparison with itself.
+    if base == selected and lock.get('balanced'):
+        others = [k for k in lock['arms'] if k != base]
+        if others:
+            selected = max(others, key=lambda k:lock['arms'][k]['score_gain'])
+    retained = selected != lock['selected']
     data = {(r['method'],r['scope'],r['quality']):r for r in rows if r['split']=='TEST'}
     fig, ax = plt.subplots(figsize=(11.5,7.1))
     fig.subplots_adjust(left=.035, bottom=.02, top=.99, right=.98)
@@ -262,11 +272,15 @@ def plot_quality(out, lock, rows):
     def label(x,y,s,size=10,weight='normal',color='#22384a',align='left'):
         ax.text(x,y,s,va='center',ha=align,fontsize=size,fontweight=weight,color=color)
     label(0,95,'CAMUS   |   Test results by image quality',17,'bold')
-    label(0,89,f'Baseline: {base}      /      Selected on validation: {selected}      /      Same patients and acquisitions',10.5)
+    if retained:
+        label(0,89,f'Retained baseline: {base}      /      Challenger by VAL score (not promoted): {selected}',10.5)
+    else:
+        label(0,89,f'Baseline: {base}      /      Selected on validation: {selected}      /      Same patients and acquisitions',10.5)
     label(47,82,'EF MAE (pp), lower is better',11,'bold',align='center')
     label(83,82,'mDice (%), higher is better',11,'bold',align='center')
+    other = 'Challenger' if retained else 'Selected'
     for x,title in zip([0,14,26,40,52,63,75,87,99],
-                       ['Input','Quality','n','Baseline','Selected','Change','Baseline','Selected','Change']):
+                       ['Input','Quality','n','Baseline',other,'Change','Baseline',other,'Change']):
         label(x,77,title,10,'bold',align='left' if x<26 else 'right')
     for j,(scope,title) in enumerate([('paired_worst','Both views'),('4CH','4CH'),('2CH','2CH')]):
         y = 71 - j*21
@@ -291,7 +305,7 @@ def plot_quality(out, lock, rows):
                 label(x,pos,f'{first:.2f}',align='right')
                 label(x+12,pos,f'{last:.2f}',weight='bold',align='right')
                 label(x+23.5,pos,f'{last-first:+.2f}',color=color,align='right')
-    label(0,8,'Change = selected minus baseline in percentage points. Green indicates improvement; orange indicates deterioration.',9.6)
+    label(0,8,f'Change = {other.lower()} minus baseline in percentage points. Green indicates improvement; orange indicates deterioration.',9.6)
     label(0,3.8,'Paired quality takes the worse view. Single views use their own grade. Small groups are descriptive, not model-selection criteria.',9.3)
     fig.savefig(out/'quality_test.png',dpi=170)
     fig.savefig(out/'quality_test.pdf')

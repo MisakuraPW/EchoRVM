@@ -474,6 +474,14 @@ class TransferTests(unittest.TestCase):
         self.assertFalse(passes(four=4.5, dice=90.59))
         self.assertFalse(passes(ef=4., myo=87.34))
 
+    def test_balanced_report_plots_both_views_and_myocardium(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            v = dict(delta=.2, ci95=[-.1,.4])
+            rows = dict(all=dict(mae=v, dice_pct=v, MYO=v), **{'4CH':dict(all=dict(single_view_mae=v))})
+            lock = dict(balanced=True, baseline='ref', selected='ref', arms={'ref':{},'new':{'model':'abc'}})
+            summary.plot_intervals(Path(tmp), lock, {'abc':rows})
+            self.assertTrue((Path(tmp)/'val_changes.png').is_file())
+
     def test_structure_report_preserves_phases_and_empty_surfaces(self):
         masks = np.zeros((10, 10), int)
         masks[2:4, 2:4], masks[4:6,3:6] = 1, 2
@@ -553,6 +561,9 @@ class TransferTests(unittest.TestCase):
             self.assertEqual(len(checked),80)
             summary.plot_quality(out,lock,checked)
             self.assertTrue((out/'quality_test.pdf').is_file())
+            retained = dict(lock, balanced=True, selected='base', arms={'base':{},'new':{'score_gain':.1}})
+            summary.plot_quality(out, retained, checked)
+            self.assertTrue((out/'quality_test.png').is_file())
             summary.table(out/'quality.csv',rows[:-1])
             with self.assertRaisesRegex(ValueError,'Changed quality table'):
                 summary.read_quality(out,path,lock)
