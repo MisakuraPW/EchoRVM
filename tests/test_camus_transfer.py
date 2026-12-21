@@ -139,6 +139,32 @@ class TransferTests(unittest.TestCase):
         torch.testing.assert_close(gt[1], y[1])
         torch.testing.assert_close(gt2[1], high[1])
 
+    def test_view_detail_uses_original_cine_ids_for_both_endpoints(self):
+        net = nn.Module()
+        net.detail = cr.ContourDetail(view_detail=True)
+        fine = torch.rand(8, 32, 32)
+        low = torch.randn(8, 4, 16, 16, requires_grad=True)
+        base = torch.nn.functional.interpolate(low, scale_factor=2, mode='bilinear', align_corners=False)
+        ids = [7, 0, 4, 1]
+        torch.testing.assert_close(cr.refine(net, fine, low, ids), base)
+        with self.assertRaisesRegex(ValueError, 'index'):
+            net.detail(fine, low)
+        with torch.no_grad():
+            net.detail.exit[-1].bias.copy_(torch.arange(8))
+        out = cr.refine(net, fine, low, ids)
+        expected = torch.arange(8).view(2,4)[[1,1,0,0,0,0,1,1]]
+        torch.testing.assert_close(out, base + expected[:,:,None,None])
+        out[:2].mean().backward()
+        grad = net.detail.exit[-1].weight.grad
+        self.assertFalse(grad[:4].any())
+        self.assertGreater(float(grad[4:].norm()), 0)
+        torch.testing.assert_close(cr.refine(net, fine[:2], low[:2], [7]), out[:2])
+        with patch.object(cr, 'model') as build:
+            cr.from_protocol('t6', 'cpu', {'detail': True, 'view_detail': True})
+            self.assertTrue(build.call_args.kwargs['view_detail'])
+            cr.from_protocol('t6', 'cpu', {})
+            self.assertFalse(build.call_args.kwargs['view_detail'])
+
     def test_detail_original_grid_letterbox(self):
         # Odd letterbox width must be scaled, not recomputed and rounded a second time.
         src = np.zeros((2,173,237), np.uint8)

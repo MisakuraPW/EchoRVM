@@ -164,7 +164,10 @@ def adapt_grid(net, side):
     enc.patch_embed.num_patches = t*new*new
 
 
-def model(source, device, side=112, geometry=None, detail=False, align_tail=False, mono_fit=None):
+def model(source, device, side=112, geometry=None, detail=False, align_tail=False, mono_fit=None,
+          view_detail=False):
+    if view_detail and not detail:
+        raise ValueError('View-specific output requires the detail head')
     net = load(source)
     net.align_tail = align_tail
     adapt_grid(net, side)
@@ -179,8 +182,22 @@ def model(source, device, side=112, geometry=None, detail=False, align_tail=Fals
             raise ValueError('Single-view training is auxiliary to the biplane model')
         net.register_buffer('mono_fit', torch.tensor(mono_fit, dtype=torch.float32))
     if detail:
-        net.detail = ContourDetail()
+        net.detail = ContourDetail(view_detail=view_detail)
     return net.to(device)
+
+
+def from_protocol(source, device, protocol):
+    return model(source, device, side=protocol.get('side',112), geometry=protocol.get('geometry_fit'),
+                 detail=protocol.get('detail',False), align_tail=protocol.get('align_tail',False),
+                 mono_fit=protocol.get('mono_fit'), view_detail=protocol.get('view_detail',False))
+
+
+def refine(net, image, coarse, ids):
+    if not getattr(net.detail, 'view_detail', False):
+        return net.detail(image, coarse)
+    # Cines checks 2CH,4CH pairs on disk, but length sorting mixes them in a batch.
+    views = torch.as_tensor(ids, device=coarse.device).remainder(2).repeat_interleave(2)
+    return net.detail(image, coarse, views)
 
 
 def read_ef(head, sequence, lengths):
@@ -276,7 +293,7 @@ def losses(net, batch):
     ids, x, lengths, labels, y, *extra = batch
     with torch.autocast('cuda', dtype=torch.bfloat16, enabled=x.is_cuda):
         pred, coarse = forward(net, x, lengths)
-        z = net.detail(extra[0], coarse) if extra else coarse
+        z = refine(net, extra[0], coarse, ids) if extra else coarse
     ef = F.smooth_l1_loss(pred, labels, beta=2.)
     if hasattr(net, 'geometry'):
         # Undo packing before coupling the two distinct acquisitions of each case.

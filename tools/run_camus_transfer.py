@@ -196,7 +196,7 @@ def run(args, out, ckpt):
     geometry = fit_train(training) if args.biplane else None
     mono_fit = [list(fit_train(training, view=i)) for i in (0, 1)] if args.single_view else None
     net = model(args.source, 'cuda', side=args.side, geometry=geometry, detail=args.detail,
-                align_tail=args.align_tail, mono_fit=mono_fit)
+                align_tail=args.align_tail, mono_fit=mono_fit, view_detail=args.view_detail)
     net.wall = args.wall
     files = [Path(__file__), ROOT/'research_pipeline/camus_biplane.py', ROOT/'research_pipeline/camus_detail.py',
              ROOT/'research_pipeline/camus_augment.py']
@@ -229,6 +229,9 @@ def run(args, out, ckpt):
                         detail_parameters=sum(p.numel() for p in net.detail.parameters()),
                         detail_input='112 video; aligned 224 first/last image, stored order; one shared encoder',
                         segmentation_loss='0.25 * 112 loss + 0.75 * 224 loss, same foreground Dice + 0.3 CE')
+    if args.view_detail:
+        protocol.update(arm=protocol['arm']+'_view', view_detail=True,
+                        detail_output='2CH and 4CH each have a 1x1 residual projection; all earlier layers shared')
     if args.regularize:
         protocol.update(arm=protocol['arm']+'_regularized',
                         regularize='TRAIN only: 65% rotation +/-7 deg, scale 0.90..1.10 with clipping guard; '
@@ -287,6 +290,7 @@ def main():
     p.add_argument('--side', type=int, choices=(112, 160), default=112)
     p.add_argument('--biplane', action='store_true', help='Train views as pairs and couple EF to predicted contours')
     p.add_argument('--detail', action='store_true', help='Refine segmentation on aligned 224-pixel images')
+    p.add_argument('--view-detail', action='store_true', help='Separate only the final detail projection by view')
     p.add_argument('--regularize', action='store_true', help='Cine-consistent pose and gain augmentation on TRAIN')
     p.add_argument('--align-tail', action='store_true', help='Use real left context in the incomplete final block')
     p.add_argument('--single-view', action='store_true', help='Also train a same-view EF estimate when the other view is absent')
@@ -297,6 +301,8 @@ def main():
         p.error('Invalid tag')
     if args.detail and args.side != 112:
         p.error('--detail requires --side 112')
+    if args.view_detail and not args.detail:
+        p.error('--view-detail requires --detail')
     if args.align_tail and args.sampling != 'native':
         p.error('--align-tail is only defined for native sampling')
     if args.single_view and not args.biplane:

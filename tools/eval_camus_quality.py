@@ -11,7 +11,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from research_pipeline.artifacts import (digest, export_results, file_hash, mark_done,
                                          run_lock, verify_done, write_json)
-from research_pipeline.camus_transfer import Cines, model
+from research_pipeline.camus_transfer import Cines, from_protocol
 from research_pipeline.camus_transfer_data import DATA, patients, prepare
 from research_pipeline.camus_transfer_metrics import evaluate
 from tools.report_camus_transfer import checked, select
@@ -84,8 +84,7 @@ def replay_test(args, folder):
             digest(patients(args.data_root)) != protocol['split']):
         raise ValueError('Invalid split or source')
     side, detail = protocol.get('side',112), protocol.get('detail',False)
-    net = model(args.source, 'cuda', side=side, geometry=protocol.get('geometry_fit'), detail=detail,
-                align_tail=protocol.get('align_tail',False), mono_fit=protocol.get('mono_fit'))
+    net = from_protocol(args.source, 'cuda', protocol)
     restore(net, args.output/'ckpt'/folder.name, folder, protocol)
     paths = prepare(args.data_root, args.output/'cache/v1', 'testing', side=side, detail=detail,
                     lock=folder/'VAL_LOCK.json')

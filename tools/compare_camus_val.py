@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.run_camus_transfer import OUT, SOURCE, T6_HASH, read, restore
 from research_pipeline.camus_transfer_data import CLASSES, DATA, patients, prepare
 from research_pipeline.camus_biplane import single_view
-from research_pipeline.camus_transfer import Cines, forward, model
+from research_pipeline.camus_transfer import Cines, forward, from_protocol, refine
 from research_pipeline.camus_transfer_metrics import evaluate
 from research_pipeline.artifacts import digest, file_hash, write_json
 
@@ -77,7 +77,7 @@ def isolated_four_chamber(net, data, rows):
         with torch.autocast('cuda',dtype=torch.bfloat16,enabled=x.is_cuda):
             direct, logits = forward(net,x,lengths)
             if data.detail:
-                logits = net.detail(extra[0],logits)
+                logits = refine(net, extra[0], logits, [j])
         predictions.append(.5*(direct + single_view(logits,net.mono_fit,view)))
     pred = torch.cat(predictions).cpu().numpy()
     err = abs(pred-rows['single_predictions'][:,1])
@@ -98,8 +98,7 @@ def replay(args, tag, reference_fit=None):
     data = Cines(paths, 'cuda', protocol.get('sampling','native'))
     if len(paths) != 100:
         raise ValueError('Not all validation views are present')
-    net = model(args.source, 'cuda', side=side, geometry=protocol.get('geometry_fit'), detail=detail,
-                align_tail=protocol.get('align_tail', False), mono_fit=protocol.get('mono_fit'))
+    net = from_protocol(args.source, 'cuda', protocol)
     lock = restore(net, args.output/'ckpt'/tag, out, protocol)
     rows = {}
     metrics = evaluate(net, data, read(out/'runtime.json')['micro'], native=True, quality=True,
