@@ -164,8 +164,9 @@ def adapt_grid(net, side):
     enc.patch_embed.num_patches = t*new*new
 
 
-def model(source, device, side=112, geometry=None, detail=False):
+def model(source, device, side=112, geometry=None, detail=False, align_tail=False):
     net = load(source)
+    net.align_tail = align_tail
     adapt_grid(net, side)
     expand_seg(net.seg)
     net.requires_grad_(True).train()
@@ -187,6 +188,16 @@ def read_ef(head, sequence, lengths):
     return head.regress((h.float()*weights).sum(1)).squeeze(-1).float()*100
 
 
+def aligned_clip(x, lengths, t):
+    """End a partial final clip at the actual last frame, using real past frames on the left."""
+    if t == 0:
+        return x[:, :16], None
+    padding = (t + 16 - lengths).clamp(min=0, max=15)
+    positions = t + torch.arange(16, device=x.device)[None] - padding[:, None]
+    view = torch.arange(len(x), device=x.device)[:, None]
+    return x[view, positions], padding
+
+
 def forward(net, x, lengths):
     """Longest first. Retired rows are never passed to the next recurrent step."""
     if sorted(lengths, reverse=True) != lengths or len(x) != len(lengths) or min(lengths) < 2:
@@ -196,7 +207,10 @@ def forward(net, x, lengths):
     state, chunks, ends = None, [], []
     for t in range(0, lengths[0], 16):
         k = sum(n > t for n in lengths)
-        video = x[:k, t:t+16, None].expand(-1, -1, 3, -1, -1)
+        clip, offset = x[:k, t:t+16], None
+        if getattr(net, 'align_tail', False):
+            clip, offset = aligned_clip(x[:k], ll[:k], t)
+        video = clip[:, :, None].expand(-1, -1, 3, -1, -1)
         out = net.backbone.stream_clip(video, state[:k] if state is not None else None)
         state = out['final_state']
         z = out['features']
@@ -205,8 +219,17 @@ def forward(net, x, lengths):
         keep = sum(n > t+16 for n in lengths)
         if keep < k:
             rows = torch.arange(keep, k, device=x.device)
-            ends.append(z[rows, (ll[keep:k]-t-1)//2])
-        chunks.append(F.pad(out['frame_outputs'].mean(2), (0, 0, 0, 0, 0, count-k)))
+            index = ll[keep:k]-t-1
+            if offset is not None:
+                index = index + offset[keep:k]
+            ends.append(z[rows, index//2])
+        h = out['frame_outputs'].mean(2)
+        if offset is not None:
+            # Overlap is encoder context only. EF sees exactly one descriptor per actual frame.
+            pos = offset[:, None] + torch.arange(16, device=x.device)[None]
+            h = h.gather(1, pos.clamp_max(15)[:, :, None].expand(-1,-1,h.shape[-1]))
+            h = h.masked_fill((pos >= 16)[:, :, None], 0.)
+        chunks.append(F.pad(h, (0, 0, 0, 0, 0, count-k)))
     pred = read_ef(net.ef, torch.cat(chunks, 1), ll)
     planes = torch.stack((start, torch.cat(ends[::-1])), 1).flatten(0, 1)
     logits = net.seg(planes, x.shape[-1]//8).float()

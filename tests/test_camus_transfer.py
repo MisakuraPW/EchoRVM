@@ -17,6 +17,7 @@ from research_pipeline import camus_transfer_metrics as metrics
 from research_pipeline.ar_jf import Refiner
 from tests.test_ar_jm import Backbone
 from tools import compare_camus_val as compare
+from tools import report_camus_transfer as summary
 from tools import run_camus_transfer as runner
 
 
@@ -186,6 +187,37 @@ class TransferTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cr.forward(net, x, n[::-1])
 
+    def test_tail_context_does_not_add_ef_descriptors_or_recurrent_calls(self):
+        calls = []
+        class IdentityStream(nn.Module):
+            def stream_clip(self, x, state):
+                calls.append(x[:, :, 0, 0, 0].detach().clone())
+                h = x[:, :, :1, 0, 0, None].expand(-1, -1, -1, 4)
+                return dict(features=h[:,1::2], frame_outputs=h, final_state=h[:,-1])
+        net = nn.Module()
+        net.align_tail = True
+        net.backbone, net.seg = IdentityStream(), FourClasses()
+        net.refiner, net.ef = Refiner(), nn.Identity()
+        lengths = [42,33,32,24,18,17,16,13]
+        x = torch.arange(48.).expand(len(lengths), -1).clone()
+        for i,n in enumerate(lengths):
+            x[i,n:] = n-1 if n<=16 else -500
+        x.requires_grad_(True)
+        with patch.object(cr, 'read_ef', side_effect=lambda head,h,n:h[:,:,0]) as read, \
+                patch.object(net.seg,'forward',wraps=net.seg.forward) as seg:
+            y,_ = cr.forward(net, x[:,:,None,None].expand(-1,-1,112,112), lengths)
+        self.assertEqual([len(v) for v in calls], [8,6,2])
+        torch.testing.assert_close(calls[1][-1], torch.arange(1.,17.))
+        torch.testing.assert_close(calls[2][-1], torch.arange(17.,33.))
+        self.assertEqual(read.call_count, 1)
+        ends = seg.call_args[0][0][1::2,0,0]
+        torch.testing.assert_close(ends, torch.tensor(lengths).float()-1)
+        for i,n in enumerate(lengths):
+            torch.testing.assert_close(y[i,:n], torch.arange(float(n)))
+        sum(y[i,:n].sum() for i,n in enumerate(lengths)).backward()
+        expected = torch.arange(48)[None] < torch.tensor(lengths)[:,None]
+        torch.testing.assert_close(x.grad, expected.float())
+
     def test_cine_translation_protects_both_ends(self):
         target = torch.zeros(2, 2, 15, 15, dtype=torch.uint8)
         target[0, 0, 0, 0] = 2
@@ -225,6 +257,14 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(report['all']['dice_pct']['delta'],-.5)
         self.assertEqual(report['4CH']['at_most_16']['dice_pct']['n'],1)
         self.assertEqual(report['2CH']['poor']['single_view_mae']['n'],0)
+        rows = list(summary.differences('new', report))
+        self.assertEqual(len(rows), 39)
+        self.assertEqual(report['any_tail_1_to_4']['mae']['n'], 2)
+        self.assertEqual(report['4CH']['tail_1_to_4']['dice_pct']['n'], 1)
+        self.assertEqual(rows[0]['candidate_minus_baseline'], 3.)
+        self.assertEqual(rows[2]['metric'], 'same_formula_without_joint_training')
+        empty = next(r for r in rows if r['view']=='2CH' and r['subset']=='poor')
+        self.assertIsNone(empty['CI95_low'])
         with self.assertRaises(ValueError):
             compare.compare(a,dict(b, length=a['length'][::-1]))
         with self.assertRaises(ValueError):
@@ -280,6 +320,63 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(summary['macro']['dice_pct'], 100)
         self.assertEqual(summary['LA']['empty_surface'], 1)
         self.assertIsNone(summary['LA']['hd95_mm'])
+
+    def test_joint_selection_guards_both_metrics(self):
+        base = dict(EF_MAE=5., mDice=90.)
+        def passes(ef, d):
+            return summary.decision(base, dict(EF_MAE=ef, mDice=d))['eligible']
+        self.assertTrue(passes(4.69, 89.98))
+        self.assertTrue(passes(5.09, 90.5))
+        self.assertTrue(passes(4.8, 89.9))
+        self.assertTrue(passes(5.1, 90.3))
+        self.assertFalse(passes(4.69, 89.82))
+        self.assertFalse(passes(5.11, 90.6))
+        self.assertFalse(passes(4.99, 90.2))
+
+    def test_structure_report_preserves_phases_and_empty_surfaces(self):
+        masks = np.zeros((10, 10), int)
+        masks[2:4, 2:4], masks[4:6,3:6] = 1, 2
+        sample = metrics.measures(masks, masks, np.array([.1,.1]))
+        stats = {k:metrics.summarize([sample]*(200 if k=='all' else 100),True)
+                 for k in ('all','ED','ES','2CH','4CH')}
+        rows = list(summary.structures('small','VAL',{'native':stats}))
+        self.assertEqual(len(rows), 20)
+        self.assertEqual(rows[2]['undefined_surface_count'], 200)
+        self.assertIsNone(rows[2]['HD95_mm'])
+        self.assertEqual(rows[4]['frames'], 100)
+        stats['ES']['frames'] = 99
+        with self.assertRaises(ValueError):
+            list(summary.structures('small','VAL',{'native':stats}))
+
+    def test_cross_arm_summary_requires_preexisting_selection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ['summary', '--run', 'base', tmp, '--out', tmp, '--report']
+            with patch('sys.argv',args), patch.object(summary,'select',return_value={'selected':'base'}), \
+                    patch.object(summary,'report') as run:
+                with self.assertRaisesRegex(RuntimeError, 'Missing or changed'):
+                    summary.main()
+                runner.write_json(Path(tmp)/'selection.json', {'selected':'other'})
+                with self.assertRaisesRegex(RuntimeError, 'Missing or changed'):
+                    summary.main()
+                run.assert_not_called()
+
+    def test_selection_only_opens_development_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            history = folder/'history.csv'
+            history.write_text('epoch,score,seconds\n1,8,1\n2,9,2\n', encoding='utf-8')
+            protocol = dict(smoke=False, seed=2, source_sha256='src', dev='train-val',
+                            split='fixed', train_views=800, val_views=100)
+            lock = dict(smoke=False, epoch=1, epochs_trained=2, history_hash=runner.file_hash(history),
+                        protocol=runner.digest(protocol), split='validation', score=8., sha256='best')
+            data = {'validation.json':dict(score=8.), 'VAL_LOCK.json':lock, 'protocol.json':protocol}
+            with patch.object(summary,'checked',side_effect=lambda d,k:data[k]), \
+                    patch.object(summary,'row',return_value=dict(EF_MAE=4.,mDice=92.)):
+                runner.write_json(folder/'validation.json',data['validation.json'])
+                self.assertEqual(summary.select({'base':folder})['selected'],'base')
+                lock['epoch'] = 2
+                with self.assertRaisesRegex(ValueError,'Unexpected selected epoch'):
+                    summary.select({'base':folder})
 
     def test_no_unlocked_test_and_no_partial_test(self):
         with self.assertRaises(ValueError):

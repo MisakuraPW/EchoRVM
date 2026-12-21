@@ -34,7 +34,9 @@ def compare(a, b):
             raise ValueError('Mismatched VAL patients or views')
     total = len(a['mae'])
     short = (a['length'] <= 16).any(axis=1)
-    partitions = {'all':np.ones(total,bool), 'any_at_most_16':short, 'both_over_16':~short}
+    tail = (a['length'] > 16) & ((a['length']-1)%16 < 4)
+    partitions = {'all':np.ones(total,bool), 'any_at_most_16':short, 'both_over_16':~short,
+                  'any_tail_1_to_4':tail.any(axis=1), 'no_tail_1_to_4':~tail.any(axis=1)}
     result = {}
     for name, use in partitions.items():
         entry = dict(mae=paired(a['mae'],b['mae'],use),
@@ -48,7 +50,8 @@ def compare(a, b):
         length = a['length'][:,i]
         result[view] = {}
         for key, use in [('all', np.ones(total,bool)), ('at_most_16',length<=16),
-                         ('over_16',length>16), ('good_medium', ~a['poor'][:,i]), ('poor',a['poor'][:,i])]:
+                         ('over_16',length>16), ('tail_1_to_4',tail[:,i]),
+                         ('good_medium', ~a['poor'][:,i]), ('poor',a['poor'][:,i])]:
             result[view][key] = dict(single_view_mae=paired(a['per_view'][:,i],b['per_view'][:,i],use),
                                      dice_pct=paired(a['dice'][:,i],b['dice'][:,i],use))
     return result
@@ -66,7 +69,8 @@ def replay(args, tag, reference_fit=None):
     data = Cines(paths, 'cuda', protocol.get('sampling','native'))
     if len(paths) != 100:
         raise ValueError('Not all validation views are present')
-    net = model(args.source, 'cuda', side=side, geometry=protocol.get('geometry_fit'), detail=detail)
+    net = model(args.source, 'cuda', side=side, geometry=protocol.get('geometry_fit'), detail=detail,
+                align_tail=protocol.get('align_tail', False))
     lock = restore(net, args.output/'ckpt'/tag, out, protocol)
     rows = {}
     metrics = evaluate(net, data, read(out/'runtime.json')['micro'], native=True,
@@ -89,11 +93,16 @@ def main():
     p.add_argument('--source', type=Path, default=SOURCE)
     p.add_argument('--output', type=Path, default=OUT)
     p.add_argument('--name', required=True)
+    p.add_argument('--paired-control', nargs=2, metavar=('CONTROL','CANDIDATE'),
+                   help='Compare two already replayed candidates without an additional model pass')
     args = p.parse_args()
     if not all(re.fullmatch('[A-Za-z0-9_-]+', v) for v in (args.name, args.baseline, *args.candidate)):
         p.error('Invalid tag')
     if file_hash(args.source) != T6_HASH:
         raise ValueError('Source mismatch')
+    if args.paired_control and (len(set(args.paired_control)) != 2 or
+                                not set(args.paired_control).issubset(args.candidate)):
+        raise ValueError('Paired control must identify two different candidates')
     torch.set_num_threads(2)
     torch.backends.cuda.matmul.allow_tf32 = True
     dest = args.output/'comparisons'/f'{args.name}.json'
@@ -106,12 +115,19 @@ def main():
     baseline, sha = replay(args, args.baseline, ref)
     report = dict(baseline=args.baseline, sha256=sha, split='validation', counts='patients',
                   bootstrap='5000 paired patient resamples; descriptive after model selection', arms={})
+    retained = {}
     for tag in args.candidate:
         rows, candidate_sha = replay(args, tag)
         control = baseline
         if configs[tag].get('side',112) != side or tuple(configs[tag].get('geometry_fit',[])) != ref:
             control = {k:v for k,v in baseline.items() if k != 'transfer_only'}
         report['arms'][tag] = dict(sha256=candidate_sha, paired=compare(control,rows))
+        if args.paired_control and tag in args.paired_control:
+            retained[tag] = rows
+    if args.paired_control:
+        source, target = args.paired_control
+        report['additional'] = dict(baseline=source, candidate=target,
+                                    paired=compare(retained[source],retained[target]))
     write_json(dest,report)
     print(dest,file_hash(dest),flush=True)
 

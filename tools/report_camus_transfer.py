@@ -1,0 +1,235 @@
+"""Choose a complete CAMUS arm using VAL only, then summarize sealed aggregates."""
+import argparse
+import csv
+import json
+import math
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from research_pipeline.artifacts import digest, file_hash as sha
+
+
+def read(path):
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def checked(folder, file):
+    done = read(folder/'DONE.json')
+    if file not in done or sha(folder/file) != done[file]:
+        raise ValueError(f'Missing or changed {file} in {folder}')
+    return read(folder/file)
+
+
+def row(name, split, scores):
+    ef = scores['ef_pp']
+    primary = scores.get('primary','mean_views')
+    main = ef[primary]
+    seg = scores['native']['all']
+    if main['n'] != 50 or seg['frames'] != 200 or scores['patients'] != 50:
+        raise ValueError('Incomplete official split')
+    return dict(method=name, split=split, readout=primary, patients=main['n'],
+                EF_MAE=main['mae'], EF_RMSE=main['rmse'], EF_bias=main['bias'],
+                EF_r=main['pearson'], EF_R2=main['r2'],
+                A2C_MAE=ef['2CH']['mae'], A4C_MAE=ef['4CH']['mae'],
+                mean_views_MAE=ef['mean_views']['mae'], shape_MAE=ef.get('shape',{}).get('mae'),
+                GM_MAE=ef['both_good_or_medium']['mae'], GM_n=ef['both_good_or_medium']['n'],
+                poor_MAE=ef['any_poor']['mae'], poor_n=ef['any_poor']['n'],
+                frames=seg['frames'], mDice=seg['macro']['dice_pct'], mIoU=seg['macro']['iou_pct'],
+                LV=seg['LV']['dice_pct'], MYO=seg['MYO']['dice_pct'], LA=seg['LA']['dice_pct'],
+                ED=scores['native']['ED']['macro']['dice_pct'], ES=scores['native']['ES']['macro']['dice_pct'],
+                HD95_mm=seg['macro']['hd95_mm'], ASSD_mm=seg['macro']['assd_mm'])
+
+
+def decision(ref, candidate):
+    ef = ref['EF_MAE'] - candidate['EF_MAE']
+    dice = candidate['mDice'] - ref['mDice']
+    def reaches(gain, boundary):
+        return gain >= boundary or math.isclose(gain, boundary, abs_tol=1e-10)
+    passed = ((reaches(ef, .2) and reaches(dice, -.1)) or
+              (reaches(dice, .3) and reaches(ef, -.1)))
+    return dict(ef_gain=ef, dice_gain=dice, eligible=passed, score_gain=ef+.5*dice)
+
+
+def select(runs):
+    results, hashes = {}, set()
+    for name, folder in runs.items():
+        protocol = checked(folder,'protocol.json')
+        val = checked(folder,'validation.json')
+        lock = checked(folder,'VAL_LOCK.json')
+        if (protocol['smoke'] or lock['smoke'] or lock['split']!='validation' or
+                lock['protocol'] != digest(protocol) or
+                (protocol['train_views'], protocol['val_views']) != (800, 100) or
+                not math.isclose(lock['score'],val['score'],abs_tol=.0001)):
+            raise ValueError(f'{name} is not a complete VAL-selected model')
+        hashes.add((protocol['source_sha256'],protocol['split'],protocol['dev'],protocol['seed']))
+        if sha(folder/'history.csv') != lock['history_hash']:
+            raise ValueError('Training history hash mismatch')
+        with (folder/'history.csv').open(encoding='utf-8-sig',newline='') as src:
+            history = list(csv.DictReader(src))
+        if len(history) != lock['epochs_trained'] or not history:
+            raise ValueError('Incomplete training history')
+        best = min(history,key=lambda r:float(r['score']))
+        if int(best['epoch']) != lock['epoch'] or not math.isclose(float(best['score']),lock['score']):
+            raise ValueError('Unexpected selected epoch')
+        valrow = row(name,'VAL',val)
+        if not results:
+            ref = valrow
+        if name in results or not name:
+            raise ValueError('Use distinct non-empty arm names')
+        results[name] = dict(model=lock['sha256'], protocol=lock['protocol'],
+                             epoch=lock['epoch'], trained=len(history),
+                             mean_s=sum(float(r['seconds']) for r in history)/len(history),
+                             val_hash=sha(folder/'validation.json'), val=valrow,
+                             **decision(ref,valrow))
+    if len(hashes)!=1:
+        raise ValueError('Source weights, split, seed or development inputs differ')
+    baseline = next(iter(results))
+    winner = max([baseline]+[k for k,v in results.items() if v['eligible']],
+                 key=lambda k:results[k]['score_gain'])
+    return dict(baseline=baseline, selected=winner, arms=results,
+                rule='VAL only: EF gain >=0.20 or native macro Dice gain >=0.30 pp; other gain >=-0.10. '
+                     'Rank survivors by EF gain + 0.5*Dice gain; earlier arm breaks ties.')
+
+
+def table(path, rows):
+    with path.open('w',encoding='utf-8-sig',newline='') as dest:
+        writer = csv.DictWriter(dest,fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def structures(name, split, scores):
+    for group in ('all', 'ED', 'ES', '2CH', '4CH'):
+        report = scores['native'][group]
+        if report['frames'] != (200 if group == 'all' else 100):
+            raise ValueError('Incomplete native structure panel')
+        for label in ('LV', 'MYO', 'LA', 'macro'):
+            v = report[label]
+            yield dict(method=name, split=split, subset=group, structure=label,
+                       frames=report['frames'], Dice_pct=v['dice_pct'], IoU_pct=v['iou_pct'],
+                       global_Dice_pct=v.get('global_dice_pct'), HD95_mm=v.get('hd95_mm'),
+                       ASSD_mm=v.get('assd_mm'), undefined_surface_count=v.get('empty_surface'))
+
+
+def differences(name, groups):
+    def record(view, subset, metric, v):
+        lo, hi = v.get('ci95', (None, None))
+        return dict(method=name, view=view, subset=subset, metric=metric, patients=v['n'],
+                    baseline=v.get('baseline'), candidate=v.get('candidate'),
+                    candidate_minus_baseline=v.get('delta'), CI95_low=lo, CI95_high=hi)
+    for group in ('all', 'any_at_most_16', 'both_over_16', 'any_tail_1_to_4', 'no_tail_1_to_4'):
+        if group not in groups:
+            continue
+        for key in ('mae', 'dice_pct', 'same_formula_without_joint_training'):
+            if key in groups[group]:
+                yield record('paired views', group, key, groups[group][key])
+    for view in ('2CH', '4CH'):
+        for subset, stats in groups[view].items():
+            for key in ('single_view_mae', 'dice_pct'):
+                yield record(view, subset, key, stats[key])
+
+
+def plot_intervals(path, lock, paired):
+    import matplotlib
+    matplotlib.use('Agg')
+    from matplotlib import pyplot as plt
+    names = [k for k in lock['arms'] if k != lock['baseline']]
+    fig, axes = plt.subplots(1,2,figsize=(11.4,3.15+.52*len(names)))
+    fig.subplots_adjust(left=.17,right=.968,bottom=.26,top=.75,wspace=.31)
+    fig.text(.04,.917,'CAMUS   |   Paired validation changes',size=16,weight='bold',color='#172b37')
+    fig.text(.04,.851,'50 patients, same source videos. Positive values favor the candidate.',size=11)
+    for j, (ax, key, title, sign) in enumerate(zip(
+            axes, ['mae','dice_pct'], ['Reduction in EF MAE (pp)','Increase in native mDice (pp)'], [-1,1])):
+        ax.axvline(0,color='#5b6771',ls='--',lw=1)
+        ax.set_title(title,loc='left',fontsize=11,pad=9)
+        limit = .05
+        for i,name in enumerate(names):
+            v = paired[lock['arms'][name]['model']]['all'][key]
+            lo,hi = sorted(sign*t for t in v['ci95'])
+            d = sign*v['delta']
+            limit = max(limit,abs(lo),abs(hi))
+            selected = name == lock['selected']
+            color = '#00775e' if selected else '#3e608d'
+            ax.plot([lo,hi],[i,i],lw=1.9,color=color,marker='|',ms=8)
+            ax.scatter(d,i,s=49,marker='D' if selected else 'o',color=color,zorder=3)
+        ax.set_yticks(range(len(names)),names if j==0 else ['']*len(names))
+        ax.set_xlim(-1.1*limit,1.1*limit)
+        ax.set_ylim(len(names)-.4,-.6)
+        ax.grid(axis='x',color='#d8dde1',lw=.6,alpha=.6)
+        ax.set_axisbelow(True)
+        ax.spines[['left','right','top']].set_visible(False)
+        ax.tick_params(axis='y',length=0,pad=12)
+    fig.text(.04,.118,f"Reference: {lock['baseline']}     |     VAL selection: {lock['selected']}",size=10.5,weight='bold')
+    fig.text(.04,.055,'95% percentile intervals from 5,000 paired patient resamples. Descriptive after selection; single training seed.',size=9.5)
+    fig.savefig(path/'val_changes.png',dpi=175)
+    fig.savefig(path/'val_changes.pdf')
+    plt.close(fig)
+
+
+def report(out, runs, lock, files):
+    paired = {}
+    relative = []
+    by_hash = {arm['model']:name for name,arm in lock['arms'].items()}
+    for path in files:
+        pack = read(path)
+        if pack['split'] != 'validation' or pack['sha256'] != lock['arms'][lock['baseline']]['model']:
+            raise ValueError('Incompatible paired replay')
+        for arm in pack['arms'].values():
+            paired[arm['sha256']] = arm['paired']
+        if 'additional' in pack:
+            item = pack['additional']
+            ref, target = [by_hash[pack['arms'][item[k]]['sha256']] for k in ('baseline','candidate')]
+            relative.extend(differences(f'{target} vs {ref}', item['paired']))
+    rows, details, changes = [], [], []
+    for name, folder in runs.items():
+        selected = lock['arms'][name]
+        if files and name != lock['baseline']:
+            data = paired[selected['model']]
+            group = data['all']
+            for key,field in [('mae','EF_MAE'),('dice_pct','mDice')]:
+                baseline = lock['arms'][lock['baseline']]['val'][field]
+                if (group[key]['n'] != 50 or
+                        not math.isclose(group[key]['baseline'], baseline, abs_tol=1.e-4) or
+                        not math.isclose(group[key]['candidate'],selected['val'][field],abs_tol=1.e-4)):
+                    raise ValueError('Unexpected replay mismatch')
+            changes.extend(differences(name, data))
+        raw = checked(folder,'testing.json')
+        test = row(name,'TEST',raw)
+        details.extend(structures(name, 'VAL', checked(folder,'validation.json')))
+        details.extend(structures(name, 'TEST', raw))
+        for values in (selected['val'], test):
+            rows.append(dict(**values, selected=name==lock['selected'], epoch=selected['epoch'],
+                             epochs_trained=selected['trained'], mean_epoch_s=selected['mean_s']))
+    table(out/'metrics.csv',rows)
+    table(out/'structures.csv',details)
+    if paired:
+        table(out/'val_paired.csv',changes+relative)
+        plot_intervals(out,lock,paired)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--run', nargs=2, action='append', required=True, metavar=('LABEL','SEALED_DIRECTORY'))
+    p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--report',action='store_true',help='Read only sealed aggregate TEST metrics after VAL selection')
+    p.add_argument('--paired', type=Path, nargs='*', default=[])
+    args = p.parse_args()
+    runs = {name:Path(path) for name,path in args.run}
+    if len(runs) != len(args.run):
+        p.error('Duplicate labels')
+    args.out.mkdir(parents=True,exist_ok=True)
+    lock = select(runs)
+    dest = args.out/'selection.json'
+    if args.report:
+        if not dest.is_file() or read(dest)!=lock:
+            raise RuntimeError('Missing or changed VAL selection')
+        report(args.out,runs,lock,args.paired)
+    else:
+        with dest.open('x',encoding='utf-8') as f:
+            json.dump(lock,f,indent=2,allow_nan=False)
+    print('Selected using VAL:',lock['selected'])
+
+
+if __name__ == '__main__':
+    main()
