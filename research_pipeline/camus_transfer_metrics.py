@@ -1,0 +1,110 @@
+"""CAMUS evaluation, patient-balanced, no per-case data in exported results."""
+import numpy as np
+import torch
+from torch.nn import functional as F
+from scipy.ndimage import binary_erosion
+from scipy.spatial import cKDTree
+
+from .camus_transfer import forward
+from .camus_transfer_data import CLASSES, VIEWS, fit_box
+
+
+def regression(actual, estimate):
+    actual, estimate = np.asarray(actual, float), np.asarray(estimate, float)
+    if actual.shape != estimate.shape or not np.isfinite([actual, estimate]).all():
+        raise ValueError('Invalid EF estimates')
+    diff = estimate-actual
+    sd = float(diff.std(ddof=1)) if len(actual) > 1 else None
+    return dict(n=len(actual), mae=float(abs(diff).mean()), rmse=float(np.sqrt(np.mean(diff**2))),
+                bias=float(diff.mean()), sd=sd,
+                r2=float(1-np.mean(diff**2)/actual.var()) if actual.var() else None,
+                pearson=float(np.corrcoef(actual, estimate)[0,1]) if actual.std() and estimate.std() else None)
+
+
+def distances(a, b, spacing):
+    if not a.any() or not b.any():
+        return None
+    x, y = [np.argwhere(v ^ binary_erosion(v))*spacing for v in (a, b)]
+    uv = cKDTree(y).query(x)[0]
+    vu = cKDTree(x).query(y)[0]
+    return [max(np.percentile(uv,95), np.percentile(vu,95)), (uv.mean()+vu.mean())/2]
+
+
+def measures(pred, true, spacing=None):
+    rows = []
+    for k in range(1, 4):
+        a, b = pred == k, true == k
+        s, hit = int(a.sum()+b.sum()), int((a & b).sum())
+        rows.append((s, hit, 2*hit/s if s else 1., hit/(s-hit) if s else 1.,
+                     distances(a, b, spacing) if spacing is not None else None))
+    return rows
+
+
+def summarize(rows, native=False):
+    # Equal views and phases per patient. Global Dice instead pools counts.
+    metrics = {}
+    for i, name in enumerate(CLASSES):
+        s, hit, dice, iou, surface = zip(*(row[i] for row in rows))
+        record = dict(dice_pct=float(100*np.mean(dice)), iou_pct=float(100*np.mean(iou)),
+                      global_dice_pct=200*sum(hit)/sum(s) if sum(s) else None)
+        if native:
+            good = [v for v in surface if v is not None]
+            record.update(hd95_mm=float(np.mean(good, axis=0)[0]) if good else None,
+                          assd_mm=float(np.mean(good, axis=0)[1]) if good else None,
+                          empty_surface=len(rows)-len(good))
+        metrics[name] = record
+    macro = {key: float(np.mean([m[key] for m in metrics.values()]))
+             for key in metrics['LV'] if key != 'empty_surface' and all(
+                 m[key] is not None for m in metrics.values())}
+    return dict(frames=len(rows), macro=macro, **metrics)
+
+
+def native_masks(logits, shape):
+    y, x, h, w = fit_box(*shape)
+    crop = logits[:, :, y:y+h, x:x+w]
+    return F.interpolate(crop, size=shape, mode='bilinear', align_corners=False).argmax(1).numpy()
+
+
+@torch.inference_mode()
+def evaluate(net, data, micro, *, native=False):
+    net.eval()
+    n = len(data.paths)
+    estimates = torch.empty(n, device=data.labels.device)
+    outputs = torch.empty(n, 2, 4, 112, 112, device=data.labels.device)
+    for i in range(0, n, micro):
+        ids, x, lengths, _, _ = data.batch(data.by_length[i:i+micro])
+        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=x.is_cuda):
+            ef, logits = forward(net, x, lengths)
+        estimates[ids] = ef
+        outputs[ids] = logits.view(-1, 2, 4, 112, 112)
+    if not torch.isfinite(outputs).all():
+        raise RuntimeError('Nonfinite segmentation logits')
+    labels = data.labels.cpu().numpy()[::2]
+    pred = estimates.cpu().numpy().reshape(-1, 2)
+    ef = {v: regression(labels, pred[:, i]) for i, v in enumerate(VIEWS)}
+    ef['mean_views'] = regression(labels, pred.mean(1))
+    if native:
+        # Worst quality of the two views defines each patient stratum.
+        poor = np.array([str(q).lower() == 'poor' for q in data.qualities]).reshape(-1,2).any(1)
+        for key, use in [('both_good_or_medium', ~poor), ('any_poor', poor)]:
+            if use.any():
+                ef[key] = regression(labels[use], pred.mean(1)[use])
+    hard = outputs.argmax(2).cpu().numpy()
+    target = data.masks.cpu().numpy()
+    seg = summarize([measures(a,b) for a,b in zip(hard.reshape(-1,112,112), target.reshape(-1,112,112))])
+    result = dict(patients=n//2, ef_pp=ef, segmentation112=seg,
+                  score=ef['mean_views']['mae']+.5*(100-seg['macro']['dice_pct']))
+    if native:
+        outputs = outputs.cpu()
+        groups = {'all': [], 'ED': [], 'ES': [], '2CH': [], '4CH': []}
+        for i, path in enumerate(data.paths):
+            with np.load(path, allow_pickle=False) as item:
+                gt, spacing = item['native'], item['spacing']
+            mask = native_masks(outputs[i], gt.shape[-2:])
+            for j in (0, 1):
+                phase = 'ED' if data.first[i] == (j == 0) else 'ES'
+                row = measures(mask[j], gt[j], spacing)
+                for key in ('all', phase, VIEWS[i % 2]):
+                    groups[key].append(row)
+        result['native'] = {k:summarize(v, True) for k,v in groups.items()}
+    return result
