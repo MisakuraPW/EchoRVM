@@ -419,6 +419,20 @@ class TransferTests(unittest.TestCase):
         self.assertFalse(passes(5.11, 90.6))
         self.assertFalse(passes(4.99, 90.2))
 
+    def test_balanced_selection_protects_both_tasks_and_wall(self):
+        base = dict(EF_MAE=4.3, mDice=90.7, MYO=87.5, A4C_MAE=5.55)
+        def passes(ef=4.3, dice=90.7, myo=87.5, four=5.55):
+            sample = dict(EF_MAE=ef, mDice=dice, MYO=myo, A4C_MAE=four)
+            return summary.decision(base, sample, balanced=True)['eligible']
+        self.assertTrue(passes(ef=4.15))
+        self.assertTrue(passes(dice=90.9))
+        self.assertTrue(passes(four=5.15))
+        self.assertFalse(passes(four=5.16))
+        self.assertFalse(passes(four=5.15, ef=4.39))
+        self.assertFalse(passes(four=4.5, ef=4.41))
+        self.assertFalse(passes(four=4.5, dice=90.59))
+        self.assertFalse(passes(ef=4., myo=87.34))
+
     def test_structure_report_preserves_phases_and_empty_surfaces(self):
         masks = np.zeros((10, 10), int)
         masks[2:4, 2:4], masks[4:6,3:6] = 1, 2

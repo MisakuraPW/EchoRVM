@@ -71,7 +71,7 @@ def resolve(output, selection, pairs):
             not re.fullmatch('[a-zA-Z0-9_-]+', tag) for tag in arms):
         raise ValueError('Unexpected run names or duplicate weights')
     runs = {label:output/'result'/by_sha[record['model']] for label,record in selection['arms'].items()}
-    if select(runs) != selection:
+    if select(runs, balanced=selection.get('balanced',False)) != selection:
         raise ValueError('Local VAL choice does not match the sealed training runs')
     for folder in runs.values():
         validate(arms[folder.name]['quality'], checked(folder,'validation.json'))

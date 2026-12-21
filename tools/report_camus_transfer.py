@@ -48,17 +48,25 @@ def row(name, split, scores):
                 HD95_mm=seg['macro']['hd95_mm'], ASSD_mm=seg['macro']['assd_mm'])
 
 
-def decision(ref, candidate):
+def decision(ref, candidate, *, balanced=False):
     ef = ref['EF_MAE'] - candidate['EF_MAE']
     dice = candidate['mDice'] - ref['mDice']
     def reaches(gain, boundary):
         return gain >= boundary or math.isclose(gain, boundary, abs_tol=1e-10)
+    if balanced:
+        myo = candidate['MYO'] - ref['MYO']
+        four = ref['A4C_MAE'] - candidate['A4C_MAE']
+        score = ef + .5*dice + .15*four
+        safe = reaches(ef,-.1) and reaches(dice,-.1) and reaches(myo,-.15)
+        signal = reaches(ef,.15) or reaches(dice,.2) or reaches(four,.4)
+        return dict(ef_gain=ef, dice_gain=dice, myo_gain=myo, four_gain=four,
+                    eligible=safe and signal and score>0, score_gain=score)
     passed = ((reaches(ef, .2) and reaches(dice, -.1)) or
               (reaches(dice, .3) and reaches(ef, -.1)))
     return dict(ef_gain=ef, dice_gain=dice, eligible=passed, score_gain=ef+.5*dice)
 
 
-def select(runs):
+def select(runs, *, balanced=False):
     results, hashes = {}, set()
     for name, folder in runs.items():
         protocol = checked(folder,'protocol.json')
@@ -88,12 +96,17 @@ def select(runs):
                              epoch=lock['epoch'], trained=len(history),
                              mean_s=math.fsum(float(r['seconds']) for r in history)/len(history),
                              val_hash=sha(folder/'validation.json'), val=valrow,
-                             **decision(ref,valrow))
+                             **decision(ref,valrow,balanced=balanced))
     if len(hashes)!=1:
         raise ValueError('Source weights, split, seed or development inputs differ')
     baseline = next(iter(results))
     winner = max([baseline]+[k for k,v in results.items() if v['eligible']],
                  key=lambda k:results[k]['score_gain'])
+    if balanced:
+        return dict(baseline=baseline, selected=winner, arms=results, balanced=True,
+                    rule='VAL vs first arm: paired EF and mDice gains >=-0.10 pp, MYO >=-0.15. '
+                         'Require paired EF >=0.15, mDice >=0.20 or 4CH MAE gain >=0.40. '
+                         'Maximize positive EF gain + 0.50*mDice gain + 0.15*4CH gain. Earlier wins ties.')
     return dict(baseline=baseline, selected=winner, arms=results,
                 rule='VAL only: EF gain >=0.20 or native macro Dice gain >=0.30 pp; other gain >=-0.10. '
                      'Rank survivors by EF gain + 0.5*Dice gain; earlier arm breaks ties.')
@@ -289,6 +302,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--run', nargs=2, action='append', required=True, metavar=('LABEL','SEALED_DIRECTORY'))
     p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--balanced',action='store_true',
+                   help='Follow-up selection including 4CH EF improvement and a myocardial Dice guard')
     p.add_argument('--report',action='store_true',help='Read only sealed aggregate TEST metrics after VAL selection')
     p.add_argument('--paired', type=Path, nargs='*', default=[])
     p.add_argument('--quality-dir',type=Path,help='Verified supplemental quality aggregates (report only)')
@@ -297,7 +312,7 @@ def main():
     if len(runs) != len(args.run):
         p.error('Duplicate labels')
     args.out.mkdir(parents=True,exist_ok=True)
-    lock = select(runs)
+    lock = select(runs, balanced=args.balanced)
     dest = args.out/'selection.json'
     if args.report:
         if not dest.is_file() or read(dest)!=lock:
