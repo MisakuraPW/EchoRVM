@@ -3,6 +3,8 @@ from . import ar_t6
 
 
 def motion_parameters(backbone):
+    if getattr(backbone, 'task_contrast', None) is not None:
+        return [p for p in backbone.task_contrast.parameters() if p.requires_grad]
     reader = backbone.feature_fusion
     return [p for layer in (backbone.motion_writer, reader.query, reader.output)
             for p in layer.parameters() if p.requires_grad]
@@ -31,14 +33,18 @@ class MotionTraining(ar_t6.ShiftStream):
 def build(cfg, stage, source, device):
     base = ar_t6.build(cfg, stage, source, device)
     mode = stage['dynamics']
-    base.model.backbone.enable_dynamics(mode)
+    if mode == 'contrast':
+        base.model.backbone.enable_task_contrast()
+    else:
+        base.model.backbone.enable_dynamics(mode)
     if mode == 'trajectory':
         writer = base.model.backbone.motion_writer
         axis = cfg['model']['trajectory_axis']
         writer.axis.copy_(writer.axis.new_tensor(axis['weight']))
         writer.bias.fill_(axis['bias'])
     exp = MotionTraining(base.model, base.train, base.val, base.task, base.metadata, True, False)
-    exp.native_config = dict(base.native_config, dynamics=mode)
-    exp.metadata['motion'] = dict(mode=mode, read_after_block=6, new_lr=1e-4,
+    option = dict(task_contrast=True) if mode == 'contrast' else dict(dynamics=mode)
+    exp.native_config = dict(base.native_config, **option)
+    exp.metadata['motion'] = dict(mode=mode, read_after_block=12 if mode == 'contrast' else 6, new_lr=1e-4,
         extra_parameters=sum(p.numel() for p in motion_parameters(exp.model.backbone)))
     return exp

@@ -115,13 +115,22 @@ class ForwardTemporalMAE(FinalTemporalMAE):
                     delta < 1 or keep+delta >= self.token_grid[1]*self.token_grid[2]):
                 raise ValueError('Asymmetric masking requires an A-R tube mask with two valid budgets')
         self.dynamics = None
+        self.task_contrast = None
         if config.get('dynamics'):
             self.enable_dynamics(config['dynamics'])
+        if config.get('task_contrast'):
+            self.enable_task_contrast()
+
+    def enable_task_contrast(self):
+        from .task_contrast import make_contrast
+        if self.task_contrast is not None:
+            raise ValueError('Cannot attach two task readers')
+        self.task_contrast = make_contrast(self)
 
     def enable_dynamics(self, mode):
         """Attach a second, bounded motion statistic to an existing global A-R."""
         from .recurrent_delta import make_dynamics
-        if self.forward_variant != 'mid_read' or self.trend_slot or self.dynamics:
+        if self.forward_variant != 'mid_read' or self.trend_slot or self.dynamics or self.task_contrast is not None:
             raise ValueError('Dynamics requires a clean single global A-R')
         self.motion_writer, self.memory, self.feature_fusion = make_dynamics(
             self.embed_dim, self.memory, self.feature_fusion, mode)

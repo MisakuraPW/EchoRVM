@@ -6,7 +6,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch
 
-from models import recurrent_delta as motion, forward_temporal_mae, final_temporal_mae
+from models import recurrent_delta as motion, forward_temporal_mae, final_temporal_mae, task_contrast
 from research_pipeline import ar_dynamics, ar_joint
 from research_pipeline.artifacts import file_hash, run_lock, verify_done, write_json
 from research_pipeline.config import safe_name, validate
@@ -17,7 +17,7 @@ from tools.run_patch8_stage_a import lock_selection, read
 ROOT = recipe.ROOT.with_name('outputs_ar_dynamics')
 COMMON = recipe.COMMON + ['motion.json']
 FORMAL = recipe.FORMAL + ['motion.json']
-ARMS = {'directed': 'BDyn', 'trajectory': 'BCycle'}
+ARMS = {'directed': 'BDyn', 'trajectory': 'BCycle', 'contrast': 'CContrast'}
 
 
 def plan(tag, smoke, mode):
@@ -41,6 +41,10 @@ def plan(tag, smoke, mode):
         p['code'].append(file_hash(fit_cr_cycle.__file__))
         p['matched'] = ('T6 JO + JOD/JA/JF. Four overlapping sectors of relative area and its '
                         'derivative; axis fixed from TRAIN annotation pairs at C12. No masks at inference.')
+    elif mode == 'contrast':
+        p['code'].append(file_hash(task_contrast.__file__))
+        p['matched'] = ('T6 JO + JOD/JA/JF. One unmodified state and write path; rank-32 shared '
+                        'state-conditioned spatial (seg) and temporal (EF) contrast residuals at exit.')
     return validate(cfg), p
 
 
@@ -64,11 +68,18 @@ def mechanism(net, cfg, smoke):
         counts.append(torch.stack((rms(matrix), rms(base), rms(delta),
             rms(delta - delta.mean(1, keepdim=True))), 1).cpu())
 
-    reader = net.backbone.feature_fusion
+    def record_views(ds, de, x, gate):
+        def rms(x):
+            return x.float().square().flatten(1).mean(1).sqrt()
+        counts.append(torch.stack((rms(ds), rms(de), rms(x), rms(gate),
+            rms(ds.mean(2)), rms(de.mean(1))), 1).cpu())
+
+    multi = net.backbone.task_contrast is not None
+    reader = net.backbone.task_contrast if multi else net.backbone.feature_fusion
     ef_data = cfg['data']['ef_recipe']['data']
     train = [c for c in recipe.jf._load_manifest(ef_data['manifest'])['train']
              if c['frames'] >= 128][:(4 if smoke else 32)]
-    reader.observe = record
+    reader.observe = record_views if multi else record
     try:
         for j in range(0, len(train), 4):
             x = torch.stack([recipe.jm.frames(c, 0, 128) for c in train[j:j+4]]).cuda()
@@ -78,6 +89,16 @@ def mechanism(net, cfg, smoke):
     finally:
         reader.observe = None
     stats = torch.cat(counts)
+    if multi:
+        mean = stats.mean(0)
+        if (len(stats) != len(train)*7 or not torch.isfinite(stats).all()
+                or torch.any(mean[:4] <= 0) or torch.any(mean[4:] > 1e-5)):
+            raise ValueError('Inactive or non-centered history residual')
+        return dict(split='train', cases=len(train), history_reads=len(stats), extra_state=0,
+            rms=dict(zip(('spatial','temporal','base','gate','spatial_drift','temporal_drift'),
+                         mean.tolist())),
+            extra_parameters=sum(t.numel() for t in reader.parameters()),
+            description='Residual amplitude and centering on TRAIN; not a performance score.')
     if (len(stats) != len(train)*7 or not torch.isfinite(stats).all()
             or torch.any(stats.mean(0) <= 0)):
         raise ValueError('Motion contribution missing or invalid')

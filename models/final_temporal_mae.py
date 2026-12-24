@@ -258,11 +258,13 @@ class FinalTemporalMAE(TemporalMAE):
                 states.append(pooled.mean(1))
             if not reconstruct:
                 native = encoded.reshape(b, gt, gh * gw, -1) * tv[:, :, None, None]
-                features.append(native)
+                reader = getattr(self, 'task_contrast', None)
+                spatial, temporal = (native, native) if reader is None else reader(native, previous, tv)
+                features.append(spatial)
                 if return_local:
                     raw = raw.reshape_as(native) * tv[:, :, None, None]
                     visible = valid.reshape(b, gt, gh * gw)
-                    base, final = self._frame_exits(native, previous, visible)
+                    base, final = self._frame_exits(temporal, previous, visible)
                     lb = self.frame_base_features(raw, visible)
                     frame_base.append(base); frame_final.append(final)
                     local_base.append(lb); local_final.append(self.frame_features(raw, visible)); local.append(raw)

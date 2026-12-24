@@ -165,10 +165,12 @@ class Joint(nn.Module):
                 read = torch.where(mask,incoming.to(previous),previous)
             encoded,raw = model.encode_current(clip,None,read)
             shaped = encoded.reshape(len(clip),8,-1,model.embed_dim)
+            reader = getattr(model, 'task_contrast', None)
+            spatial, temporal = (shaped, shaped) if reader is None else reader(shaped, read)
             if pooling:
-                descriptors.append(shaped.mean(2).repeat_interleave(2,1))
+                descriptors.append(temporal.mean(2).repeat_interleave(2,1))
             for row,pos in by_clip[i]:
-                grids[row,pos] = shaped[row,(pos-i*16)//2]
+                grids[row,pos] = spatial[row,(pos-i*16)//2]
             # The final writer has no consumer in training; skip only that write.
             if collect or i+1<video.shape[1]//16:
                 valid = torch.ones(encoded.shape[:2],device=video.device,dtype=torch.bool)
