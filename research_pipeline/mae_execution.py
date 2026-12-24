@@ -13,7 +13,7 @@ def supported(model):
                         for layer in model.modules()))
 
 
-def local_objective(model, clip, mask, indices, state):
+def local_objective(model, clip, mask, indices, state, *, return_encoded=False):
     encoded, raw = model.encode_current(clip, mask, state, visible_indices=indices)
     writing = raw if model.memory_write_source == 'local' else encoded
     if getattr(model, 'trend_slot', False):
@@ -32,7 +32,8 @@ def local_objective(model, clip, mask, indices, state):
     error = ((pred.float()-target.float()).square().mean(-1)*mask).sum(1)
     if model.memory_mode != 'none':
         _, state = model._call(model.memory, pooled, state)
-    return error, mask.float().sum(1), state
+    result = error, mask.float().sum(1), state
+    return (*result, encoded) if return_encoded else result
 
 
 def enable_compiled_clips(model):
@@ -46,7 +47,7 @@ def enable_compiled_clips(model):
                                                    dynamic=True, fullgraph=True)
 
 
-def active_clip_loss(model, samples, seed):
+def active_clip_loss(model, samples, seed, *, observer=None):
     """Same per-window objective, but batch real clips across unequal lengths.
 
     A finished window leaves the active batch. No padding, state detachment,
@@ -54,6 +55,9 @@ def active_clip_loss(model, samples, seed):
     """
     if not samples or not supported(model):
         raise ValueError('Active-clip execution requires a deterministic temporal MAE')
+    if observer is not None and (getattr(model, '_pipeline_compiled_clip', None) is not None
+                                 or getattr(model, 'asymmetric_mask', False)):
+        raise ValueError('Feature observation requires eager clips without subgroup splitting')
     device = next(model.parameters()).device
     lengths = [len(sample['video']) for sample in samples]
     if any(t < model.local_frames or t % model.local_frames for t in lengths):
@@ -96,8 +100,12 @@ def active_clip_loss(model, samples, seed):
         indexed = model.frame_readout == 'repeat'
         indices = mask.to(torch.int8).argsort(dim=1, stable=True)[:, :keep] if indexed else None
         step_function = getattr(model, '_pipeline_compiled_clip', None)
-        error, count, state = (step_function(clip, mask, indices, state) if step_function is not None else
-                               local_objective(model, clip, mask, indices, state))
+        if observer is not None:
+            error, count, state, encoded = local_objective(model, clip, mask, indices, state, return_encoded=True)
+            observer(clip, encoded, orders.index_select(0, ids), indices, ids, active)
+        else:
+            error, count, state = (step_function(clip, mask, indices, state) if step_function is not None else
+                                   local_objective(model, clip, mask, indices, state))
         included = torch.tensor([start+model.local_frames > lengths[i]-min(lengths[i], model.reconstruction_recent_frames)
                                  for i in active], device=device)
         numerator = numerator.index_add(0, ids, error*included)

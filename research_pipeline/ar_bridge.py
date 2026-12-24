@@ -1,0 +1,113 @@
+"""TRAIN-only nested-tube targets for the unmodified A-R recurrent encoder."""
+from copy import deepcopy
+
+import torch
+import torch.nn.functional as F
+
+from . import ar_ec, echo
+from .mae_execution import active_clip_loss, supported
+
+
+def nested_view(order, indices, steps, width):
+    """Map student tokens to the same (tubelet, site) in the wider teacher view."""
+    b, grid = order.shape
+    if not 0 < indices.shape[1] // steps < width <= grid or indices.shape[1] % steps:
+        raise ValueError('Invalid nested tube sizes')
+    sites = order[:, :width].sort(1).values
+    time = torch.arange(steps, device=order.device) * grid
+    wide = (sites[:, None, :] + time[None, :, None]).flatten(1)
+    mask = torch.ones(b, steps * grid, dtype=torch.bool, device=order.device)
+    mask.scatter_(1, wide, False)
+    positions = torch.searchsorted(wide, indices.contiguous())
+    return mask, wide, positions
+
+
+def discrepancy(student, teacher, positions, steps, previous=None):
+    """Per-case centered spatial map and ordered change relative to the last clip."""
+    b, _, dim = student.shape
+    narrow = student.float().reshape(b, steps, -1, dim)
+    matched = teacher.gather(1, positions[..., None].expand(-1, -1, dim)).float().reshape_as(narrow)
+    x, y = narrow.mean(1), matched.mean(1)
+    spatial = 1 - F.cosine_similarity(x - x.mean(1, keepdim=True),
+                                      y - y.mean(1, keepdim=True), dim=-1).mean(1)
+    # The teacher estimates movement over more sites, not only the overlapping sites.
+    x = narrow.mean(2)
+    y = teacher.float().reshape(b, steps, -1, dim).mean(2)
+    means = x.mean(1, keepdim=True), y.mean(1, keepdim=True)
+    px, py = means if previous is None else previous
+    temporal = 1 - F.cosine_similarity(x - px, y - py, dim=-1).mean(1)
+    return spatial, temporal, means
+
+
+class Trajectory:
+    """One private, chronological teacher state per record; no future or label input."""
+
+    def __init__(self, teacher, batch):
+        self.teacher = teacher
+        self.batch = batch
+        self.state = self.means = self.previous = None
+        self.totals = None
+
+    def __call__(self, clip, encoded, order, indices, ids, active):
+        if self.previous is not None and self.previous != active:
+            take = torch.tensor([self.previous.index(i) for i in active], device=ids.device)
+            self.state = self.state.index_select(0, take)
+            self.means = tuple(x.index_select(0, take) for x in self.means)
+        with torch.no_grad():
+            mask, wide, pos = nested_view(order, indices, 8, 38)
+            target, _ = self.teacher.encode_current(clip, mask, self.state, visible_indices=wide)
+            _, self.state = self.teacher.memory(target.mean(1, keepdim=True), self.state)
+        spatial, temporal, self.means = discrepancy(encoded, target, pos, 8, self.means)
+        if self.totals is None:
+            self.totals = spatial.new_zeros((self.batch, 3))
+        row = torch.stack((spatial, temporal, torch.ones_like(spatial)), 1)
+        self.totals = self.totals.index_add(0, ids, row)
+        self.previous = active
+
+    def losses(self):
+        # Like the pixel loss: normalize within each real window, then across cases.
+        return (self.totals[:, :2] / self.totals[:, 2:]).mean(0).unbind()
+
+
+class Bridge(echo.EchoExperiment):
+    def components(self, samples):
+        device = next(self.model.parameters()).device
+        if next(self.teacher.parameters()).device != device:
+            self.teacher.to(device)
+        observer = Trajectory(self.teacher, len(samples))
+        seed = self.seed + int(self.train.dataset.epoch.value) * 1000003
+        pixel = active_clip_loss(self.model, samples, seed, observer=observer)
+        return pixel, *observer.losses()
+
+    def loss(self, samples):
+        pixel, spatial, temporal = self.components(samples)
+        self.last_metrics = dict(pixel=pixel.detach(), spatial=spatial.detach(), temporal=temporal.detach())
+        return pixel + self.calibration['weight'] * (spatial + temporal) * .5
+
+    def verify_frozen(self):
+        from tools.run_ar_jg import signature
+        key = signature(self.teacher)
+        if (self.teacher.training or key != self.calibration['teacher_signature']
+                or any(p.requires_grad or p.grad is not None for p in self.teacher.parameters())):
+            raise ValueError('A-R400 teacher changed')
+        return dict(teacher_signature=key, source=ar_ec.SOURCE)
+
+
+def build(cfg, stage, source, device):
+    if stage['id'] != 'EBridge':
+        raise ValueError('Expected EBridge')
+    ref = ar_ec.build(cfg, dict(stage, id='E0'), source, device)
+    m = ref.model
+    if (not supported(m) or m.memory_slots != 1 or m.memory_compression != 'mean'
+            or m.token_grid != (8, 14, 14) or m.visible_spatial_tokens(0) != 19
+            or m.asymmetric_mask or m.zero_decoder_history):
+        raise ValueError('Expected original global A-R400')
+    exp = Bridge(m, ref.train, ref.val, 'mae', ref.metadata, True, False)
+    exp.native_config, exp.seed, exp.epoch_offset = ref.native_config, ref.seed, ref.epoch_offset
+    exp.teacher = deepcopy(m).cpu().eval().requires_grad_(False)
+    exp.calibration = cfg['model']['bridge']
+    if exp.calibration['source'] != ar_ec.SOURCE or not 0 < exp.calibration['weight'] <= .25:
+        raise ValueError('Invalid teacher or loss weight')
+    exp.pretraining_protocol = dict(ref.pretraining_protocol, bridge=exp.calibration)
+    exp.metadata.update(continuation=exp.pretraining_protocol, loss='E0 + wider A-R spatial and temporal alignment')
+    return exp
