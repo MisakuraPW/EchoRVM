@@ -32,6 +32,11 @@ def build(cfg, stage, source, device):
     base = ar_t6.build(cfg, stage, source, device)
     mode = stage['dynamics']
     base.model.backbone.enable_dynamics(mode)
+    if mode == 'trajectory':
+        writer = base.model.backbone.motion_writer
+        axis = cfg['model']['trajectory_axis']
+        writer.axis.copy_(writer.axis.new_tensor(axis['weight']))
+        writer.bias.fill_(axis['bias'])
     exp = MotionTraining(base.model, base.train, base.val, base.task, base.metadata, True, False)
     exp.native_config = dict(base.native_config, dynamics=mode)
     exp.metadata['motion'] = dict(mode=mode, read_after_block=6, new_lr=1e-4,

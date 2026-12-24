@@ -11,12 +11,13 @@ from research_pipeline import ar_dynamics, ar_joint
 from research_pipeline.artifacts import file_hash, run_lock, verify_done, write_json
 from research_pipeline.config import safe_name, validate
 from tools import run_ar_t6 as recipe, run_ar_t11 as ref
+from tools import fit_cr_cycle
 from tools.run_patch8_stage_a import lock_selection, read
 
 ROOT = recipe.ROOT.with_name('outputs_ar_dynamics')
 COMMON = recipe.COMMON + ['motion.json']
 FORMAL = recipe.FORMAL + ['motion.json']
-ARMS = {'directed': 'BDyn'}
+ARMS = {'directed': 'BDyn', 'trajectory': 'BCycle'}
 
 
 def plan(tag, smoke, mode):
@@ -36,6 +37,10 @@ def plan(tag, smoke, mode):
     p['code'].extend(file_hash(f) for f in (__file__, ref.__file__, recipe.__file__, recipe.live.__file__,
         motion.__file__, forward_temporal_mae.__file__, final_temporal_mae.__file__, ar_joint.__file__,
         ar_dynamics.__file__, recipe.report.jr.__file__))
+    if mode == 'trajectory':
+        p['code'].append(file_hash(fit_cr_cycle.__file__))
+        p['matched'] = ('T6 JO + JOD/JA/JF. Four overlapping sectors of relative area and its '
+                        'derivative; axis fixed from TRAIN annotation pairs at C12. No masks at inference.')
     return validate(cfg), p
 
 
@@ -87,14 +92,26 @@ def mechanism(net, cfg, smoke):
 
 def run(cfg, p, dest, ckpt):
     lock_selection(dest/'protocol.json', p)
+    common, formal = COMMON, FORMAL
+    if p['mode'] == 'trajectory':
+        path = dest/'phase.json'
+        if not path.exists():
+            lock_selection(path, fit_cr_cycle.reference(cfg, p['smoke']))
+        cal = read(path)
+        print('TRAIN shape axis', cal['before'], flush=True)
+        cfg['model']['trajectory_axis'] = cal['axis']
+        common, formal = COMMON + ['phase.json'], FORMAL + ['phase.json']
+        torch.cuda.empty_cache()
     exp, initial, origin = recipe.joint(cfg, p, dest, ckpt, check_exposure=check_exposure)
     if recipe.je.signature(initial) != read(ref.BASE/'features.json')['initial_jf']:
         raise ValueError('Changed JF initialization')
     trace = mechanism(exp.model, cfg, p['smoke'])
+    if p['mode'] == 'trajectory':
+        trace['axis_after'] = fit_cr_cycle.check(exp, p['smoke'], cal)
     write_json(dest/'motion.json', trace)
     print('TRAIN motion', trace, flush=True)
     ref.finish(cfg, p, exp, initial, origin, dest, ckpt, arm=p['arm'], base='JO2',
-               common=COMMON, formal=FORMAL)
+               common=common, formal=formal)
 
 
 if __name__ == '__main__':
@@ -114,4 +131,4 @@ if __name__ == '__main__':
             elif read(dest/'protocol.json') != p:
                 raise ValueError('Different sealed study')
             if not p['smoke']:
-                recipe.archive(dest, FORMAL)
+                recipe.archive(dest, FORMAL + (['phase.json'] if args.mode == 'trajectory' else []))

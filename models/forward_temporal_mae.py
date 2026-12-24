@@ -178,7 +178,8 @@ class ForwardTemporalMAE(FinalTemporalMAE):
     def write_summary(self, encoded, mask, valid, previous):
         if self.dynamics:
             mean = super().write_summary(encoded, mask, valid, previous)
-            return torch.cat((mean, self.motion_writer(encoded, self.token_grid[0], mask, valid).to(mean)), 1)
+            motion = self.motion_writer(encoded, self.token_grid[0], mask, valid, previous)
+            return torch.cat((mean, motion.to(mean)), 1)
         if self.trend_slot:
             # Tube masking and unmasked streaming both preserve time-major order.
             h = encoded.reshape(len(encoded),8,-1,self.embed_dim).mean(2)
