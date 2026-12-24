@@ -19,6 +19,11 @@ from tools.run_patch8_stage_a import lock_selection, read
 
 ROOT = ec.FS / 'outputs_ar_bridge'
 ARM = 'EBridge'
+OBJECTIVES = {
+    'EBridge': 'Pixel plus spatial and temporal alignment at the output.',
+    'ELevels': 'Pixel plus spatial alignment at a fixed intermediate block, temporal alignment at the output.',
+    'ELatent': 'Only output spatial and temporal alignment; pixel error logged with no pixel gradient.',
+}
 SSL_FILES = ['metrics.csv', 'summary.json', 'runtime.json', 'frozen_integrity.json']
 TRANSFER = ['ef.csv', 'seg.csv', 'lock.json', 'val_ef.csv', 'val_seg.csv', 'val.json']
 COMMON = SSL_FILES + TRANSFER + ['protocol.json', 'calibration.json', 'mechanism.json',
@@ -26,10 +31,12 @@ COMMON = SSL_FILES + TRANSFER + ['protocol.json', 'calibration.json', 'mechanism
 FORMAL = COMMON + ['TEST_LOCK.json', 'test.json', 'test_reference.json', 'training.png']
 
 
-def plan(tag, smoke):
+def plan(tag, smoke, arm=ARM, spatial_block=0):
+    if arm not in OBJECTIVES or (spatial_block not in (3, 6, 9) if arm == 'ELevels' else spatial_block != 0):
+        raise ValueError('Only ELevels needs an intermediate block (3, 6, or 9)')
     cfg = ec.plan(tag, smoke)
     cfg['adapter'] = 'research_pipeline.ar_bridge:build'
-    cfg['stages'] = [dict(id=ARM, kind='mae', source=str(ec.SOURCE))]
+    cfg['stages'] = [dict(id=arm, kind='mae', source=str(ec.SOURCE), spatial_block=spatial_block)]
     if not smoke:
         cfg['runtime'].update(batch_candidates=[16, 32], checkpoint_candidates=[False],
                               thread_candidates=[2, 4], probe_updates=4, probe_warmup_updates=1)
@@ -39,7 +46,8 @@ def plan(tag, smoke):
 def calibrate(cfg):
     """Set auxiliary strength once on a TRAIN panel. Bound gradient load on both paths."""
     stage = cfg['stages'][0]
-    cfg['model']['bridge'] = dict(source=ar_ec.SOURCE, weight=.1)
+    allocation = dict(spatial_block=stage['spatial_block'], latent_only=stage['id']=='ELatent')
+    cfg['model']['bridge'] = dict(source=ar_ec.SOURCE, weight=.1, **allocation)
     exp = ar_bridge.build(stage_config(cfg, stage), stage, ec.SOURCE, 'cuda')
     m = exp.model.cuda().eval()
     samples = panel(exp)
@@ -60,7 +68,13 @@ def calibrate(cfg):
     # Aim for 20% on the shared block, with <=50% on either recurrent path.
     ratio = base / auxiliary
     weight = min(.25, .2 * float(ratio[2]), .5 * float(ratio[:2].min()))
-    info = dict(weight=weight, source=ar_ec.SOURCE, teacher_signature=probes.signature(exp.teacher),
+    reference = None
+    if stage['id'] != ARM and not cfg['smoke']:
+        reference = matched_calibration(samples, exp.teacher)
+        weight = reference['weight']
+        if not 0 < weight <= .25 or (weight / ratio).max() > 1:
+            raise ValueError('Original auxiliary strength not safe for this readout')
+    info = dict(weight=weight, source=ar_ec.SOURCE, teacher_signature=probes.signature(exp.teacher), **allocation,
                 train_cases=len(samples), visible_sites=[19, 38], initial_pixel=pixel.item(),
                 initial_spatial=space.item(), initial_temporal=motion.item(),
                 gradient_order=['write', 'read', 'block7'], base_grad=base.tolist(),
@@ -70,8 +84,20 @@ def calibrate(cfg):
     return info
 
 
+def matched_calibration(samples, teacher):
+    parent = ROOT / 'result' / 'ar_bridge_20261224'
+    cal = read(parent / 'calibration.json')
+    if (not verify_done(parent) or cal['source'] != ar_ec.SOURCE
+            or cal['teacher_signature'] != probes.signature(teacher)
+            or cal['panel'] != digest([(int(s['record_index']), s['frame_indices'].tolist()) for s in samples])):
+        raise ValueError('The nested teacher or the matched TRAIN panel changed')
+    return cal
+
+
 def run(tag, cfg, dest):
     smoke = cfg['smoke']
+    arm = cfg['stages'][0]['id']
+    spatial_block = cfg['stages'][0]['spatial_block']
     name = cfg['run']['tag']
     root = ec.ROOT / 'result' / name
     ref = ec.ROOT / 'result' / ('ar_ec_20261220' + ('_smoke' if smoke else ''))
@@ -82,12 +108,12 @@ def run(tag, cfg, dest):
     if shutil.disk_usage(ROOT).free < 12 * 2**30:
         raise OSError('Insufficient free space')
     lock_selection(dest / 'protocol.json', dict(smoke=smoke, tag=name, parent=ar_ec.SOURCE,
+        arm=arm, spatial_block=spatial_block,
         reference=file_hash(ref / 'probes/DONE.json'),
         code=[file_hash(f) for f in (__file__, ar_bridge.__file__, mae_execution.__file__, probes.__file__)],
         selection='Last TRAIN-only continuation epoch after all-split unlabeled parent; '
                   'VAL-locked EF and segmentation probes. Must pass both E0 and AR400.',
-        objective='Pixel E0 plus centered spatial maps and ordered movement relative to previous clip mean. '
-                  'Frozen nested-view teacher, no additional inference weights.'))
+        objective=OBJECTIVES[arm] + ' Frozen nested-view teacher, no additional inference weights.'))
     lock = dest / 'calibration.json'
     if not lock.exists():
         lock_selection(lock, calibrate(cfg))
@@ -95,17 +121,17 @@ def run(tag, cfg, dest):
     torch.cuda.empty_cache()
     ec.execute(cfg)
     ec.verify(cfg)
-    exposure = check_exposure(root / ARM, ref / 'E0', smoke)
-    path = source(name, ARM)
+    exposure = check_exposure(root / arm, ref / 'E0', smoke)
+    path = source(name, arm)
     payload = torch.load(path, map_location='cpu', weights_only=False)
     if (payload['config']['pretraining_data_protocol']['bridge'] != cfg['model']['bridge']
             or any('teacher' in key for key in payload['model'])
-            or read(root / ARM / 'frozen_integrity.json')['teacher_signature'] != cfg['model']['bridge']['teacher_signature']):
+            or read(root / arm / 'frozen_integrity.json')['teacher_signature'] != cfg['model']['bridge']['teacher_signature']):
         raise ValueError('Unexpected model export or teacher drift')
     del payload
-    probes.run(tag, smoke, rolling_sources={ARM: path}, reference=ref / 'probes')
+    probes.run(tag, smoke, rolling_sources={arm: path}, reference=ref / 'probes')
     folder = root / 'probes'
-    candidate = folder / ARM
+    candidate = folder / arm
     aligned = align(candidate, ref / 'probes')
     if (not verify_done(folder) or read(candidate / 'protocol.json')['source'] != file_hash(path)
             or not smoke and aligned != dict(ef=1279, seg=2576)):
@@ -115,7 +141,7 @@ def run(tag, cfg, dest):
     decision = read(folder / 'decision.json')
     write_json(dest / 'decision.json', dict(decision, split='val',
                candidate=bool(decision['meets_E0'] and decision['meets_AR400'])))
-    for src, files in ((root / ARM, SSL_FILES), (candidate, TRANSFER)):
+    for src, files in ((root / arm, SSL_FILES), (candidate, TRANSFER)):
         for item in files:
             shutil.copyfile(src / item, dest / item)
     shutil.copyfile(candidate / 'protocol.json', dest / 'probe.json')
@@ -123,9 +149,9 @@ def run(tag, cfg, dest):
         for item in ['TEST_LOCK.json', 'test_reference.json']:
             shutil.copyfile(folder / item, dest / item)
         shutil.copyfile(candidate / 'test.json', dest / 'test.json')
-        if read(dest / 'TEST_LOCK.json')['weights'][ARM] != read(dest / 'lock.json'):
+        if read(dest / 'TEST_LOCK.json')['weights'][arm] != read(dest / 'lock.json'):
             raise ValueError('Unmatched TEST lock')
-        report.plot(root, dest / 'training.png', ('E0', ARM), ('AR400', 'E0', ARM), ref)
+        report.plot(root, dest / 'training.png', ('E0', arm), ('AR400', 'E0', arm), ref)
     mark_done(dest, COMMON if smoke else FORMAL)
 
 
@@ -133,9 +159,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['plan', 'smoke', 'run'])
     parser.add_argument('--tag', required=True, type=safe_name)
+    parser.add_argument('--arm', choices=OBJECTIVES, default=ARM)
+    parser.add_argument('--spatial-block', type=int, default=0)
     args = parser.parse_args()
     smoke = args.action == 'smoke'
-    cfg = plan(args.tag, smoke)
+    cfg = plan(args.tag, smoke, args.arm, args.spatial_block)
     if args.action == 'plan':
         print(cfg['run'], cfg['training'], cfg['runtime'])
         return
@@ -143,8 +171,11 @@ def main():
     with run_lock(dest):
         if not verify_done(dest):
             run(args.tag, cfg, dest)
-        elif read(dest / 'protocol.json')['smoke'] != smoke:
-            raise ValueError('Smoke/formal collision')
+        else:
+            saved = read(dest / 'protocol.json')
+            if (saved['smoke'], saved.get('arm', ARM), saved.get('spatial_block', 0)) != (
+                    smoke, args.arm, args.spatial_block):
+                raise ValueError('Tag belongs to a different nested-view experiment')
         if not smoke:
             archive(dest, FORMAL)
 

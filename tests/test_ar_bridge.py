@@ -64,6 +64,43 @@ class TestBridge(unittest.TestCase):
         torch.testing.assert_close(original[-1][1][[0, 2, 3]], new[-1][1][[0, 2, 3]])
         self.assertGreater((original[-1][1][1] - new[-1][1][1]).norm().item(), 0)
 
+    def test_split_depth_respects_the_two_paths(self):
+        pixel, spatial, temporal = self.exp.components(self.data)
+        self.exp.calibration['spatial_block'] = 1
+        x, shape, motion = self.exp.components(self.data)
+        torch.testing.assert_close(x, pixel, rtol=0, atol=0)
+        torch.testing.assert_close(motion, temporal, rtol=0, atol=0)
+        self.assertNotEqual(float(spatial.detach()), float(shape.detach()))
+        shape.backward(retain_graph=True)
+        self.assertGreater(float(self.model.blocks[0].mlp.fc1.weight.grad.norm()), 0)
+        for mod in [self.model.blocks[1], self.model.memory, self.model.feature_fusion]:
+            for p in mod.parameters():
+                if p.grad is not None:  # Joint statistics may materialize zero gradients.
+                    self.assertEqual(int(p.grad.count_nonzero()), 0)
+        motion.backward()
+        self.assertTrue(any(p.grad is not None and p.grad.norm() > 0 for p in self.model.memory.parameters()))
+        self.assertEqual(len(self.model.blocks[0]._forward_hooks), 0)
+        self.assertEqual(len(self.exp.teacher.blocks[0]._forward_hooks), 0)
+
+    def test_no_pixel_training_in_latent_branch(self):
+        self.exp.calibration['latent_only'] = True
+        objective = self.exp.loss(self.data)
+        self.assertGreater(float(self.exp.last_metrics['pixel']), 0)
+        objective.backward()
+        self.assertTrue(all(p.grad is None for p in self.model.decoder_pred.parameters()))
+        self.assertTrue(all(p.grad is None for p in self.exp.teacher.parameters()))
+        self.assertTrue(any(p.grad is not None and p.grad.norm() > 0 for p in self.model.feature_fusion.parameters()))
+
+    def test_taps_cleanup_on_failure(self):
+        self.exp.calibration['spatial_block'] = 1
+        with self.assertRaises(ValueError):
+            self.exp.components([])
+        self.assertEqual(len(self.model.blocks[0]._forward_hooks), 0)
+        self.assertEqual(len(self.exp.teacher.blocks[0]._forward_hooks), 0)
+        self.exp.calibration['spatial_block'] = 2
+        with self.assertRaises(ValueError):
+            self.exp.components(self.data)
+
     def test_previous_clip_receives_temporal_gradient(self):
         x = torch.randn(2, 8 * 19, 24, requires_grad=True)
         y = torch.randn(2, 8 * 38, 24)

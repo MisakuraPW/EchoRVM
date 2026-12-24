@@ -1,5 +1,6 @@
 """TRAIN-only nested-tube targets for the unmodified A-R recurrent encoder."""
 from copy import deepcopy
+from contextlib import ExitStack
 
 import torch
 import torch.nn.functional as F
@@ -22,14 +23,21 @@ def nested_view(order, indices, steps, width):
     return mask, wide, positions
 
 
-def discrepancy(student, teacher, positions, steps, previous=None):
-    """Per-case centered spatial map and ordered change relative to the last clip."""
+def spatial_error(student, teacher, positions, steps):
     b, _, dim = student.shape
     narrow = student.float().reshape(b, steps, -1, dim)
     matched = teacher.gather(1, positions[..., None].expand(-1, -1, dim)).float().reshape_as(narrow)
     x, y = narrow.mean(1), matched.mean(1)
-    spatial = 1 - F.cosine_similarity(x - x.mean(1, keepdim=True),
-                                      y - y.mean(1, keepdim=True), dim=-1).mean(1)
+    return 1 - F.cosine_similarity(x - x.mean(1, keepdim=True),
+                                   y - y.mean(1, keepdim=True), dim=-1).mean(1)
+
+
+def discrepancy(student, teacher, positions, steps, previous=None, *, spatial_pair=None):
+    """Per-case centered spatial map and ordered change relative to the last clip."""
+    b, _, dim = student.shape
+    narrow = student.float().reshape(b, steps, -1, dim)
+    a, bmap = (student, teacher) if spatial_pair is None else spatial_pair
+    spatial = spatial_error(a, bmap, positions, steps)
     # The teacher estimates movement over more sites, not only the overlapping sites.
     x = narrow.mean(2)
     y = teacher.float().reshape(b, steps, -1, dim).mean(2)
@@ -47,6 +55,21 @@ class Trajectory:
         self.batch = batch
         self.state = self.means = self.previous = None
         self.totals = None
+        self.taps = None
+
+    def tap(self, student, layer, stack):
+        """Each hook is local to this forward, not retained across samples or backward."""
+        if not 0 < layer < len(student.blocks):
+            raise ValueError('Spatial layer must precede the final block')
+        self.taps = {}
+        def capture(side):
+            def save(module, inputs, output):
+                if side in self.taps:
+                    raise ValueError('Spatial block ran twice for one clip')
+                self.taps[side] = F.layer_norm(output.float(), (output.shape[-1],))
+            return save
+        for side, net in (('student', student), ('teacher', self.teacher)):
+            stack.enter_context(net.blocks[layer-1].register_forward_hook(capture(side)))
 
     def __call__(self, clip, encoded, order, indices, ids, active):
         if self.previous is not None and self.previous != active:
@@ -57,7 +80,8 @@ class Trajectory:
             mask, wide, pos = nested_view(order, indices, 8, 38)
             target, _ = self.teacher.encode_current(clip, mask, self.state, visible_indices=wide)
             _, self.state = self.teacher.memory(target.mean(1, keepdim=True), self.state)
-        spatial, temporal, self.means = discrepancy(encoded, target, pos, 8, self.means)
+        pair = None if self.taps is None else (self.taps.pop('student'), self.taps.pop('teacher'))
+        spatial, temporal, self.means = discrepancy(encoded, target, pos, 8, self.means, spatial_pair=pair)
         if self.totals is None:
             self.totals = spatial.new_zeros((self.batch, 3))
         row = torch.stack((spatial, temporal, torch.ones_like(spatial)), 1)
@@ -76,13 +100,18 @@ class Bridge(echo.EchoExperiment):
             self.teacher.to(device)
         observer = Trajectory(self.teacher, len(samples))
         seed = self.seed + int(self.train.dataset.epoch.value) * 1000003
-        pixel = active_clip_loss(self.model, samples, seed, observer=observer)
+        with ExitStack() as stack:
+            if self.calibration.get('spatial_block'):
+                observer.tap(self.model, self.calibration['spatial_block'], stack)
+            pixel = active_clip_loss(self.model, samples, seed, observer=observer)
         return pixel, *observer.losses()
 
     def loss(self, samples):
         pixel, spatial, temporal = self.components(samples)
         self.last_metrics = dict(pixel=pixel.detach(), spatial=spatial.detach(), temporal=temporal.detach())
-        return pixel + self.calibration['weight'] * (spatial + temporal) * .5
+        auxiliary = self.calibration['weight'] * (spatial + temporal) * .5
+        # Keep the identical masked forward for logging and matching execution.
+        return auxiliary if self.calibration.get('latent_only') else pixel + auxiliary
 
     def verify_frozen(self):
         from tools.run_ar_jg import signature
@@ -94,8 +123,8 @@ class Bridge(echo.EchoExperiment):
 
 
 def build(cfg, stage, source, device):
-    if stage['id'] != 'EBridge':
-        raise ValueError('Expected EBridge')
+    if stage['id'] not in ('EBridge', 'ELevels', 'ELatent'):
+        raise ValueError('Expected a nested-view SSL arm')
     ref = ar_ec.build(cfg, dict(stage, id='E0'), source, device)
     m = ref.model
     if (not supported(m) or m.memory_slots != 1 or m.memory_compression != 'mean'
@@ -106,8 +135,11 @@ def build(cfg, stage, source, device):
     exp.native_config, exp.seed, exp.epoch_offset = ref.native_config, ref.seed, ref.epoch_offset
     exp.teacher = deepcopy(m).cpu().eval().requires_grad_(False)
     exp.calibration = cfg['model']['bridge']
+    if ((stage['id'] == 'ELevels') != bool(exp.calibration.get('spatial_block'))
+            or (stage['id'] == 'ELatent') != bool(exp.calibration.get('latent_only'))):
+        raise ValueError('Nested-view loss and arm differ')
     if exp.calibration['source'] != ar_ec.SOURCE or not 0 < exp.calibration['weight'] <= .25:
         raise ValueError('Invalid teacher or loss weight')
     exp.pretraining_protocol = dict(ref.pretraining_protocol, bridge=exp.calibration)
-    exp.metadata.update(continuation=exp.pretraining_protocol, loss='E0 + wider A-R spatial and temporal alignment')
+    exp.metadata.update(continuation=exp.pretraining_protocol, loss=stage['id'] + ': nested spatial and temporal alignment')
     return exp
