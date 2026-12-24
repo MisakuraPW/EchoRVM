@@ -23,6 +23,7 @@ SSL = ['metrics.csv', 'summary.json', 'runtime.json']
 COMMON = SSL + TRANSFER + ['protocol.json', 'mechanism.json', 'decision.json', 'probe.json']
 FORMAL = COMMON + ['TEST_LOCK.json', 'test.json', 'test_reference.json', 'training.png']
 VARIANTS = {'EVisible': False, 'EVisibleDual': True}
+CONTROL = 'ar_ec_20261220'
 
 
 def plan(tag, arm, smoke):
@@ -35,12 +36,13 @@ def plan(tag, arm, smoke):
     return validate(cfg)
 
 
-def history_panel(cfg, ref, path, arm):
+def history_panel(cfg, path, arm):
     exp = ar_ec.build(stage_config(cfg, cfg['stages'][0]), dict(cfg['stages'][0], id='E0'), ec.SOURCE, 'cpu')
     dataset = exp.train
     del exp
     panel = {}
-    for name, weight, direct in [('E0', source(ref.name, 'E0'), True), ('EC', source(ref.name, 'EC'), False),
+    # Smoke runs subsample TRAIN, but the pretrained controls are durable, verified artifacts.
+    for name, weight, direct in [('E0', source(CONTROL, 'E0'), True), ('EC', source(CONTROL, 'EC'), False),
                                  (arm, path, VARIANTS[arm])]:
         panel[name] = audit_ar_visibility.audit(weight, dataset, direct, cfg['smoke'])
     if len({z['panel'] for z in panel.values()}) != 1:
@@ -54,7 +56,7 @@ def run(tag, arm, smoke, dest, common=COMMON, formal=FORMAL):
     cfg = plan(tag, arm, smoke)
     name = cfg['run']['tag']
     root = ec.ROOT / 'result' / name
-    ref = ec.ROOT / 'result' / ('ar_ec_20261220' + ('_smoke' if smoke else ''))
+    ref = ec.ROOT / 'result' / (CONTROL + ('_smoke' if smoke else ''))
     for base in ('E0', 'EC'):
         control = read(ref / base / 'request.json')['config']
         if not verify_done(ref / base) or any(control[k] != cfg[k] for k in ('training', 'data', 'model')):
@@ -80,7 +82,7 @@ def run(tag, arm, smoke, dest, common=COMMON, formal=FORMAL):
             or (protocol['decoder_context'] == 'original') != direct):
         raise ValueError('Wrong exposure or decoder mode')
     del payload
-    mechanism = history_panel(cfg, ref, path, arm)
+    mechanism = history_panel(cfg, path, arm)
     write_json(dest / 'mechanism.json', dict(mechanism, exposure=exposure, source=file_hash(path)))
     torch.cuda.empty_cache()
     probes.run(tag, smoke, rolling_sources={arm: path}, reference=ref / 'probes', include_ec=True)
