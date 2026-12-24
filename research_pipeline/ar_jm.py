@@ -44,6 +44,12 @@ def load(path,device='cpu'):
     return net.eval().requires_grad_(False).to(device)
 
 
+def expected_live_bytes(model):
+    """Single FP32 stream: three projected clips, retired mean/mass, and state."""
+    slots = 2 if getattr(model.backbone, 'dynamics', None) else 1
+    return 4 * (3 * 8 * 64 + 64 + 1 + slots * 384)
+
+
 class Live:
     """One batch of concurrent videos. Use reset at the start of each new batch."""
     def __init__(self,model):

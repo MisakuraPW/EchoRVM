@@ -78,7 +78,7 @@ def mirror(model,base,x):
             raise ValueError('Wrong mask or reporting time')
         if y is not None:
             errors.append(float((a-y).abs().max()))
-    if not np.isfinite(errors).all() or max(errors)>.0001 or stream.storage()!=7940:
+    if not np.isfinite(errors).all() or max(errors)>.0001 or stream.storage()!=live.expected_live_bytes(model):
         raise ValueError('JA full-mass mirror mismatch')
     return dict(max_abs_pp=max(errors),pixels_different=0,reads=len(errors),bytes=stream.storage())
 

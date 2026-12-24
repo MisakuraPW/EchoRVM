@@ -1,0 +1,117 @@
+"""Matched T6 refit with learned causal within-clip dynamics, without changing L16."""
+import argparse
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import torch
+
+from models import recurrent_delta as motion, forward_temporal_mae, final_temporal_mae
+from research_pipeline import ar_dynamics, ar_joint
+from research_pipeline.artifacts import file_hash, run_lock, verify_done, write_json
+from research_pipeline.config import safe_name, validate
+from tools import run_ar_t6 as recipe, run_ar_t11 as ref
+from tools.run_patch8_stage_a import lock_selection, read
+
+ROOT = recipe.ROOT.with_name('outputs_ar_dynamics')
+COMMON = recipe.COMMON + ['motion.json']
+FORMAL = recipe.FORMAL + ['motion.json']
+ARMS = {'directed': 'BDyn'}
+
+
+def plan(tag, smoke, mode):
+    cfg, p = recipe.plan(tag, smoke)
+    if (not verify_done(ref.BASE) or file_hash(ref.BASE/'DONE.json') != ref.SEAL
+            or file_hash(ref.CKPT/'T6.pt') != ref.SOURCE
+            or read(ref.BASE/'TEST_LOCK.json')['T6'] != ref.SOURCE):
+        raise ValueError('Unsealed T6')
+    cfg['run']['root'] = str(ROOT.with_name('outputs_ar_dynamics_joint'))
+    cfg['adapter'] = 'research_pipeline.ar_dynamics:build'
+    cfg['stages'][0]['dynamics'] = mode
+    p.pop('JR')
+    p.update(arm=ARMS[mode], mode=mode, T6=ref.SOURCE, seal=ref.SEAL, new_lr=1e-4,
+             matched='T6 JO training, same spatial and temporal origins and JOD/JA/JF refits. '
+                     'Original global S plus one directed motion statistic. No added labels or test views.',
+             reference='T6 for both gates; no TEST selection.')
+    p['code'].extend(file_hash(f) for f in (__file__, ref.__file__, recipe.__file__, recipe.live.__file__,
+        motion.__file__, forward_temporal_mae.__file__, final_temporal_mae.__file__, ar_joint.__file__,
+        ar_dynamics.__file__, recipe.report.jr.__file__))
+    return validate(cfg), p
+
+
+def check_exposure(rows, original):
+    recipe.t6.verify_exposure(rows, original)
+    reference = recipe.jm.table(ref.BASE/'JO.csv')
+    for a, b in zip(rows, reference, strict=True):
+        if any(a[k] != b[k] for k in ('spatial_applied', 'spatial_fallback', 'spatial_hist_yx',
+                                       'window_sequence_sha256', 'successful_updates')):
+            raise ValueError('Training exposure differs from T6')
+
+
+@torch.no_grad()
+def mechanism(net, cfg, smoke):
+    """Measure input-dependent read amplitude on genuine, unlabelled TRAIN windows."""
+    counts = []
+    def record(matrix, delta, base):
+        dims = (1, 2)
+        def rms(x):
+            return x.float().square().mean(dims).sqrt()
+        counts.append(torch.stack((rms(matrix), rms(base), rms(delta),
+            rms(delta - delta.mean(1, keepdim=True))), 1).cpu())
+
+    reader = net.backbone.feature_fusion
+    ef_data = cfg['data']['ef_recipe']['data']
+    train = [c for c in recipe.jf._load_manifest(ef_data['manifest'])['train']
+             if c['frames'] >= 128][:(4 if smoke else 32)]
+    reader.observe = record
+    try:
+        for j in range(0, len(train), 4):
+            x = torch.stack([recipe.jm.frames(c, 0, 128) for c in train[j:j+4]]).cuda()
+            state = None
+            for clip in x.split(16, 1):
+                state = net.backbone.stream_clip(clip, state)['final_state']
+    finally:
+        reader.observe = None
+    stats = torch.cat(counts)
+    if (len(stats) != len(train)*7 or not torch.isfinite(stats).all()
+            or torch.any(stats.mean(0) <= 0)):
+        raise ValueError('Motion contribution missing or invalid')
+    return dict(split='train', cases=len(train), history_reads=len(stats),
+        rms=dict(zip(('state', 'original_read', 'motion_read', 'within_clip_centered_read'),
+                     stats.mean(0).tolist())),
+        ratio=float(stats[:, 2].mean()/stats[:, 1].mean()),
+        extra_parameters=sum(t.numel() for m in (net.backbone.motion_writer, reader.query, reader.output)
+                             for t in m.parameters()),
+        description='Amplitude at fusion only; not an estimate of clinical benefit.')
+
+
+def run(cfg, p, dest, ckpt):
+    lock_selection(dest/'protocol.json', p)
+    exp, initial, origin = recipe.joint(cfg, p, dest, ckpt, check_exposure=check_exposure)
+    if recipe.je.signature(initial) != read(ref.BASE/'features.json')['initial_jf']:
+        raise ValueError('Changed JF initialization')
+    trace = mechanism(exp.model, cfg, p['smoke'])
+    write_json(dest/'motion.json', trace)
+    print('TRAIN motion', trace, flush=True)
+    ref.finish(cfg, p, exp, initial, origin, dest, ckpt, arm=p['arm'], base='JO2',
+               common=COMMON, formal=FORMAL)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['plan', 'smoke', 'run'])
+    parser.add_argument('--tag', type=safe_name, required=True)
+    parser.add_argument('--mode', choices=ARMS, default='directed')
+    args = parser.parse_args()
+    cfg, p = plan(args.tag, args.action == 'smoke', args.mode)
+    print(p['source'], p['arm'], p['gate'], flush=True)
+    if args.action != 'plan':
+        dest, ckpt = ROOT/'result'/p['tag'], ROOT/'ckpt'/p['tag']
+        ckpt.mkdir(parents=True, exist_ok=True)
+        with run_lock(dest):
+            if not verify_done(dest):
+                run(cfg, p, dest, ckpt)
+            elif read(dest/'protocol.json') != p:
+                raise ValueError('Different sealed study')
+            if not p['smoke']:
+                recipe.archive(dest, FORMAL)

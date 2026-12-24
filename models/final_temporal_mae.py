@@ -253,7 +253,7 @@ class FinalTemporalMAE(TemporalMAE):
                 _, proposed = self._call(self.memory, pooled, state)
                 old = torch.zeros_like(proposed) if state is None else state
                 state = torch.where(valid.any(-1)[:, None, None], proposed, old)
-                states.append(state.mean(1))
+                states.append(state[:, 0] if getattr(self, 'dynamics', None) else state.mean(1))
             else:
                 states.append(pooled.mean(1))
             if not reconstruct:

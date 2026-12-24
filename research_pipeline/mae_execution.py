@@ -16,7 +16,9 @@ def supported(model):
 def local_objective(model, clip, mask, indices, state, *, return_encoded=False):
     encoded, raw = model.encode_current(clip, mask, state, visible_indices=indices)
     writing = raw if model.memory_write_source == 'local' else encoded
-    if getattr(model, 'trend_slot', False):
+    if getattr(model, 'dynamics', None):
+        pooled = model.write_summary(writing, mask, torch.ones_like(mask), state)
+    elif getattr(model, 'trend_slot', False):
         pooled = model.write_summary(writing, mask, None, state)
     elif getattr(model, 'forward_variant', None) == 'mid_temporal_write':
         pooled = model._call(model.temporal_writer, writing, None, None)

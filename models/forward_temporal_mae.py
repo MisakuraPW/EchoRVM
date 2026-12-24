@@ -114,10 +114,28 @@ class ForwardTemporalMAE(FinalTemporalMAE):
             if (self.forward_variant != 'mid_read' or self.research_mask != 'tube' or
                     delta < 1 or keep+delta >= self.token_grid[1]*self.token_grid[2]):
                 raise ValueError('Asymmetric masking requires an A-R tube mask with two valid budgets')
+        self.dynamics = None
+        if config.get('dynamics'):
+            self.enable_dynamics(config['dynamics'])
+
+    def enable_dynamics(self, mode):
+        """Attach a second, bounded motion statistic to an existing global A-R."""
+        from .recurrent_delta import make_dynamics
+        if self.forward_variant != 'mid_read' or self.trend_slot or self.dynamics:
+            raise ValueError('Dynamics requires a clean single global A-R')
+        self.motion_writer, self.memory, self.feature_fusion = make_dynamics(
+            self.embed_dim, self.memory, self.feature_fusion, mode)
+        self.dynamics = mode
 
     @property
     def memory_slots(self):
-        return 2 if getattr(self,'trend_slot',False) else super().memory_slots
+        return 2 if getattr(self,'trend_slot',False) or getattr(self,'dynamics',None) else super().memory_slots
+
+    def _decode(self, encoded, mask, previous, visible_indices=None):
+        # The motion statistic conditions the encoder, not the reconstruction decoder.
+        if self.dynamics and previous is not None:
+            previous = previous[:, :1]
+        return super()._decode(encoded, mask, previous, visible_indices=visible_indices)
 
     def reconstruction_mask(self,batch,device,clip_index,order,*,asymmetric=True):
         if hasattr(self, 'efov_blank'):
@@ -158,6 +176,9 @@ class ForwardTemporalMAE(FinalTemporalMAE):
         return tokens, tokens
 
     def write_summary(self, encoded, mask, valid, previous):
+        if self.dynamics:
+            mean = super().write_summary(encoded, mask, valid, previous)
+            return torch.cat((mean, self.motion_writer(encoded, self.token_grid[0], mask, valid).to(mean)), 1)
         if self.trend_slot:
             # Tube masking and unmasked streaming both preserve time-major order.
             h = encoded.reshape(len(encoded),8,-1,self.embed_dim).mean(2)

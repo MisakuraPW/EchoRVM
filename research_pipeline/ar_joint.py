@@ -139,9 +139,10 @@ class Joint(nn.Module):
     def __init__(self, backbone, ef, seg):
         super().__init__()
         self.backbone,self.ef,self.seg = backbone,ef,seg
+        slots = 2 if getattr(backbone, 'dynamics', None) else 1
         if (backbone.local_frames,backbone.tubelet_size,backbone.patch_size,backbone.memory_slots,
             backbone.forward_variant,backbone.read_after_block,backbone.frame_readout,
-            backbone.memory_read_location) != (16,2,8,1,'mid_read',6,'repeat','tokens'):
+            backbone.memory_read_location) != (16,2,8,slots,'mid_read',6,'repeat','tokens'):
             raise ValueError('Expected the original fixed-L16 A-R architecture')
 
     def encode(self, video, *, read_states=None, pooling=True, targets=(), collect=True):

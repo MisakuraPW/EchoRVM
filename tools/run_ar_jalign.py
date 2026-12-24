@@ -111,16 +111,18 @@ def timing(models,x):
     for n in (128,256):
         traces = {k:[] for k in ARMS}
         peak = {k:[] for k in ARMS}
+        storage = {}
         for i in range(23):
             for k in (ARMS if i%2==0 else ARMS[::-1]):
                 torch.cuda.reset_peak_memory_stats()
                 ts,memory = jm.measure([models[k]],x[:,:n],k)
-                if memory[-1]!=7940:
+                if any(value != live.expected_live_bytes(models[k]) for value in memory[3:]):
                     raise ValueError('Unexpected persistent storage')
+                storage[k] = memory
                 if i>=3:
                     traces[k].append(ts)
                     peak[k].append(torch.cuda.max_memory_allocated())
-        output[str(n)] = {k:dict(je.summarize_times(traces[k],memory),
+        output[str(n)] = {k:dict(je.summarize_times(traces[k],storage[k]),
                                   per_clip_ms=np.percentile(traces[k],[50,95],axis=0).tolist(),
                                   peak_allocated_with_both_models=max(peak[k])) for k in ARMS}
     return output

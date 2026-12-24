@@ -62,7 +62,7 @@ class TestBridge(unittest.TestCase):
         new = trace(changed)
         torch.testing.assert_close(original[0], new[0])
         torch.testing.assert_close(original[-1][1][[0, 2, 3]], new[-1][1][[0, 2, 3]])
-        self.assertGreater(float((original[-1][1][1] - new[-1][1][1]).norm()), 0)
+        self.assertGreater((original[-1][1][1] - new[-1][1][1]).norm().item(), 0)
 
     def test_previous_clip_receives_temporal_gradient(self):
         x = torch.randn(2, 8 * 19, 24, requires_grad=True)

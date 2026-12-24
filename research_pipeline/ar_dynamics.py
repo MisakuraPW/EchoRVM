@@ -1,0 +1,39 @@
+"""Joint motion memory on the same patients, temporal origins and pixel shifts as T6."""
+from . import ar_t6
+
+
+def motion_parameters(backbone):
+    reader = backbone.feature_fusion
+    return [p for layer in (backbone.motion_writer, reader.query, reader.output)
+            for p in layer.parameters() if p.requires_grad]
+
+
+class MotionTraining(ar_t6.ShiftStream):
+    def optimizer_groups(self):
+        motion = motion_parameters(self.model.backbone)
+        new_ids = {id(p) for p in motion}
+        groups = super().optimizer_groups()
+        for group in groups:
+            group['params'] = [p for p in group['params'] if id(p) not in new_ids]
+        groups.append(dict(params=motion, lr=1e-4))
+        active = [id(p) for group in groups for p in group['params']]
+        expected = {id(p) for p in self.model.parameters() if p.requires_grad}
+        if len(active) != len(expected) or set(active) != expected or any(not g['params'] for g in groups):
+            raise ValueError('Incomplete or overlapping motion optimizer')
+        return groups
+
+    def before_epoch(self, epoch, cfg, selection, beat):
+        audit = super().before_epoch(epoch, cfg, selection, beat)
+        audit.update(motion_lr=1e-4)
+        return audit
+
+
+def build(cfg, stage, source, device):
+    base = ar_t6.build(cfg, stage, source, device)
+    mode = stage['dynamics']
+    base.model.backbone.enable_dynamics(mode)
+    exp = MotionTraining(base.model, base.train, base.val, base.task, base.metadata, True, False)
+    exp.native_config = dict(base.native_config, dynamics=mode)
+    exp.metadata['motion'] = dict(mode=mode, read_after_block=6, new_lr=1e-4,
+        extra_parameters=sum(p.numel() for p in motion_parameters(exp.model.backbone)))
+    return exp
