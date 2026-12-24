@@ -281,7 +281,9 @@ def reference_pairs(directory):
     return dict(ef=ef,seg={k:float(np.mean(v)) for k,v in seg.items()})
 
 
-def run(tag,smoke,*,rolling_sources=None,reference=None,include_ec=False):
+def run(tag,smoke,*,rolling_sources=None,reference=None,include_ec=False,rolling_reference=None):
+    if rolling_reference is not None and (reference is None or not verify_done(rolling_reference)):
+        raise ValueError('Additional RS reference requires sealed reference results')
     paths = sources(tag,smoke) if rolling_sources is None else rolling_sources
     contrasts = None if rolling_sources is None else [('RS','RR')]
     if reference is not None:
@@ -289,6 +291,10 @@ def run(tag,smoke,*,rolling_sources=None,reference=None,include_ec=False):
             raise ValueError('One new probe and sealed archived controls required')
         candidate = next(iter(paths))
         bases = ('E0','AR400','EC') if include_ec else ('E0','AR400')
+        refs = {k:reference for k in bases}
+        if rolling_reference is not None:
+            bases = (*bases,'RS')
+            refs['RS'] = rolling_reference
         contrasts = [(candidate,base) for base in bases]
     cfg,data = develop(smoke)
     name = safe_name(tag)+('_smoke' if smoke else '')
@@ -304,11 +310,13 @@ def run(tag,smoke,*,rolling_sources=None,reference=None,include_ec=False):
         locks,pairs = {},{}
         if reference is not None:
             common['reference_seal'] = file_hash(reference/'DONE.json')
+            if rolling_reference is not None:
+                common['rs_seal'] = file_hash(rolling_reference/'DONE.json')
             for _,base in contrasts:
-                prior = read(reference/base/'protocol.json')
+                prior = read(refs[base]/base/'protocol.json')
                 if any(common[k]!=prior[k] for k in ('datasets','init','seed','recipe','smoke')):
                     raise ValueError('Unmatched probe data or initialization')
-                pairs[base] = reference_pairs(reference/base)
+                pairs[base] = reference_pairs(refs[base]/base)
         files = []
         for arm,path in paths.items():
             out,ckpt = root/arm,save/arm
@@ -353,7 +361,7 @@ def run(tag,smoke,*,rolling_sources=None,reference=None,include_ec=False):
                 write_json(root/'test_pairs.json',compare(pairs,contrasts))
                 files.append('test_pairs.json')
             else:
-                write_json(root/'test_reference.json',{base:read(reference/base/'test.json') for _,base in contrasts})
+                write_json(root/'test_reference.json',{base:read(refs[base]/base/'test.json') for _,base in contrasts})
                 files.append('test_reference.json')
             files.append('TEST_LOCK.json')
         mark_done(root,files)

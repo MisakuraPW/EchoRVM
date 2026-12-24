@@ -47,7 +47,7 @@ def tube_orders(samples,seed,sites,device):
     return torch.stack(orders)
 
 
-def objective(model,samples,seed,carry,trace=None):
+def objective(model,samples,seed,carry,trace=None,*,observer=None):
     """Group equal lengths and boundary types so no zero state substitutes for a reset."""
     device = next(model.parameters()).device
     gt,h,w = model.token_grid
@@ -74,7 +74,13 @@ def objective(model,samples,seed,carry,trace=None):
             keep = gt*model.visible_spatial_tokens(0)
             indices = mask.to(torch.int8).argsort(dim=1,stable=True)[:,:keep]
             for t in range(half*size,(half+1)*size,16):
-                err,n,state = local_objective(model,x[:,t:t+16],mask,indices,state)
+                if observer is not None and through and t >= 80:
+                    err,n,new,encoded = local_objective(model,x[:,t:t+16],mask,indices,state,
+                                                       return_encoded=True)
+                    observer(x, t//16, indices, state, encoded, ids)
+                    state = new
+                else:
+                    err,n,state = local_objective(model,x[:,t:t+16],mask,indices,state)
                 if trace is not None:
                     trace.append((err,state,mask))
                 errors.append(err)

@@ -26,12 +26,12 @@ def plan(tag,arm,smoke):
     return validate(cfg)
 
 
-def check_exposure(folder,control,smoke):
+def check_exposure(folder,control,smoke,*,epochs=40):
     columns = ('epoch','successful_updates','observed_frames','visited_windows','window_sequence_sha256','lr')
     def series(root):
         return [tuple(r[k] for k in columns) for r in rows(root/'metrics.csv')]
     a,b = series(folder),series(control)
-    if a!=b or not a or (not smoke and (len(a)!=40 or int(a[-1][1])!=4680 or sum(int(r[2]) for r in a)!=19077760)):
+    if a!=b or not a or (not smoke and (len(a)!=epochs or int(a[-1][1])!=4680 or sum(int(r[2]) for r in a)!=19077760)):
         raise ValueError('Actual SSL sequence or schedule differs from E0')
     return dict(epochs=len(a),updates=int(a[-1][1]),frames=sum(int(r[2]) for r in a),matched=list(columns))
 
