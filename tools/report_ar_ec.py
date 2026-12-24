@@ -87,7 +87,7 @@ def plot(root,destination,arms,probes,reference=None):
     ax,b,c,d = axes.flat
     for arm,col in zip(arms,colors):
         data = rows((reference if reference and arm=='E0' else root)/arm/'metrics.csv')
-        for axis,name in [(ax,'train_pixel' if arm=='EP' else 'train_loss'),(b,'frames_per_second')]:
+        for axis,name in [(ax,'train_pixel' if 'train_pixel' in data[0] else 'train_loss'),(b,'frames_per_second')]:
             axis.plot([int(x['epoch']) for x in data],[float(x[name]) for x in data],label=arm,color=col)
     ax.set(title='Masked reconstruction',ylabel='TRAIN loss')
     b.set(title='Training throughput',ylabel='Real frames / second')

@@ -47,7 +47,7 @@ def enable_compiled_clips(model):
                                                    dynamic=True, fullgraph=True)
 
 
-def active_clip_loss(model, samples, seed, *, observer=None):
+def active_clip_loss(model, samples, seed, *, observer=None, mask_plan=None):
     """Same per-window objective, but batch real clips across unequal lengths.
 
     A finished window leaves the active batch. No padding, state detachment,
@@ -58,6 +58,8 @@ def active_clip_loss(model, samples, seed, *, observer=None):
     if observer is not None and (getattr(model, '_pipeline_compiled_clip', None) is not None
                                  or getattr(model, 'asymmetric_mask', False)):
         raise ValueError('Feature observation requires eager clips without subgroup splitting')
+    if mask_plan is not None and getattr(model, 'asymmetric_mask', False):
+        raise ValueError('Cannot combine two visibility schedules')
     device = next(model.parameters()).device
     lengths = [len(sample['video']) for sample in samples]
     if any(t < model.local_frames or t % model.local_frames for t in lengths):
@@ -76,6 +78,7 @@ def active_clip_loss(model, samples, seed, *, observer=None):
         generator = torch.Generator(device=device).manual_seed(seed + int(sample['record_index'])*1009)
         orders.append(torch.rand(1, gh*gw, generator=generator, device=device).argsort(-1))
     orders = torch.cat(orders)
+    planned = None if mask_plan is None else mask_plan(orders, lengths)
     # Preserve the loader's pinned storage instead of concatenating pageable CPU
     # clips at every recurrent step. Device-side stacking stays asynchronous.
     videos = [sample['video'].to(device, non_blocking=True) for sample in samples]
@@ -94,8 +97,11 @@ def active_clip_loss(model, samples, seed, *, observer=None):
             clip = clip[:, :, :1]
         elif clip.shape[2] == 1:
             clip = clip.expand(-1, -1, model.in_chans, -1, -1)
-        mask = model.reconstruction_mask(len(active), device, step, orders.index_select(0, ids),
-                                         asymmetric=asymmetric)
+        if planned is None:
+            mask = model.reconstruction_mask(len(active), device, step, orders.index_select(0, ids),
+                                             asymmetric=asymmetric)
+        else:
+            mask = planned[:, step].index_select(0, ids)
         keep = gt*model.visible_spatial_tokens(step, asymmetric=asymmetric)
         indexed = model.frame_readout == 'repeat'
         indices = mask.to(torch.int8).argsort(dim=1, stable=True)[:, :keep] if indexed else None

@@ -281,14 +281,15 @@ def reference_pairs(directory):
     return dict(ef=ef,seg={k:float(np.mean(v)) for k,v in seg.items()})
 
 
-def run(tag,smoke,*,rolling_sources=None,reference=None):
+def run(tag,smoke,*,rolling_sources=None,reference=None,include_ec=False):
     paths = sources(tag,smoke) if rolling_sources is None else rolling_sources
     contrasts = None if rolling_sources is None else [('RS','RR')]
     if reference is not None:
         if not verify_done(reference) or len(paths)!=1:
             raise ValueError('One new probe and sealed archived controls required')
         candidate = next(iter(paths))
-        contrasts = [(candidate,base) for base in ('E0','AR400')]
+        bases = ('E0','AR400','EC') if include_ec else ('E0','AR400')
+        contrasts = [(candidate,base) for base in bases]
     cfg,data = develop(smoke)
     name = safe_name(tag)+('_smoke' if smoke else '')
     root = ec.ROOT/'result'/name/'probes'
@@ -331,8 +332,7 @@ def run(tag,smoke,*,rolling_sources=None,reference=None):
             files.extend(arm+'/'+item for item in ['val.json','val_ef.csv','val_seg.csv','ef.csv','seg.csv','protocol.json','lock.json'])
         dev = compare(pairs,contrasts)
         if reference is not None:
-            decision = dict(contrasts=dev,meets_E0=passes(dev[candidate+'-E0']),
-                            meets_AR400=passes(dev[candidate+'-AR400']))
+            decision = dict(contrasts=dev, **{'meets_'+base:passes(dev[candidate+'-'+base]) for base in bases})
         elif rolling_sources is None:
             decision = dict(contrasts=dev,meets_E0=passes(dev['EC-E0']),meets_AR400=passes(dev['EC-AR400']))
         else:
