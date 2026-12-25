@@ -123,7 +123,7 @@ class Bridge(echo.EchoExperiment):
 
 
 def build(cfg, stage, source, device):
-    if stage['id'] not in ('EBridge', 'ELevels', 'ELatent'):
+    if stage['id'] not in ('EBridge', 'ELevels', 'ELatent', 'ERelLag'):
         raise ValueError('Expected a nested-view SSL arm')
     ref = ar_ec.build(cfg, dict(stage, id='E0'), source, device)
     m = ref.model
@@ -131,9 +131,13 @@ def build(cfg, stage, source, device):
             or m.token_grid != (8, 14, 14) or m.visible_spatial_tokens(0) != 19
             or m.asymmetric_mask or m.zero_decoder_history):
         raise ValueError('Expected original global A-R400')
-    exp = Bridge(m, ref.train, ref.val, 'mae', ref.metadata, True, False)
+    from .ar_rellag import RelLag, attach
+    cls = RelLag if stage['id']=='ERelLag' else Bridge
+    exp = cls(m, ref.train, ref.val, 'mae', ref.metadata, True, False)
     exp.native_config, exp.seed, exp.epoch_offset = ref.native_config, ref.seed, ref.epoch_offset
     exp.teacher = deepcopy(m).cpu().eval().requires_grad_(False)
+    if cls is RelLag:
+        attach(m)
     exp.calibration = cfg['model']['bridge']
     if ((stage['id'] == 'ELevels') != bool(exp.calibration.get('spatial_block'))
             or (stage['id'] == 'ELatent') != bool(exp.calibration.get('latent_only'))):
@@ -142,4 +146,6 @@ def build(cfg, stage, source, device):
         raise ValueError('Invalid teacher or loss weight')
     exp.pretraining_protocol = dict(ref.pretraining_protocol, bridge=exp.calibration)
     exp.metadata.update(continuation=exp.pretraining_protocol, loss=stage['id'] + ': nested spatial and temporal alignment')
+    if cls is RelLag:
+        exp.metadata['loss'] = 'ERelLag: pixel + fixed-lag teacher distance MSE'
     return exp

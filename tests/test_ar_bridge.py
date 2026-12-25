@@ -35,6 +35,30 @@ class TestBridge(unittest.TestCase):
         self.assertFalse(mask.gather(1, indices).any())
         torch.testing.assert_close(wide.gather(1, pos), indices)
 
+    def test_relative_lags(self):
+        from research_pipeline.ar_rellag import attach, RelLag
+        exp = RelLag(self.model,self.exp.train,None,'mae',{},True,False)
+        exp.teacher,exp.seed = self.exp.teacher,42
+        attach(self.model)
+        exp.calibration = dict(center=[0.,0.],scale=[1.,1.],weight=.1)
+        pixel,trace = exp.observe(self.data)
+        torch.testing.assert_close(pixel, active_clip_loss(self.model,self.data,42),rtol=0,atol=0)
+        self.assertEqual([sum(len(ids) for ids,k,_,_ in trace.rows if k==lag) for lag in (0,1)],[6,3])
+        solo = torch.stack([exp.loss([s]) for s in self.data]).mean()
+        torch.testing.assert_close(exp.loss(self.data),solo)
+        changed = deepcopy(self.data)
+        changed[1]['video'][32:] = 0
+        _,other = exp.observe(changed)
+        torch.testing.assert_close(trace.rows[0],other.rows[0])
+        _,static = exp.observe([dict(video=self.data[0]['video'].repeat(4,1,1,1),record_index=0)])
+        self.assertTrue(all(y.abs().max()<1e-5 for _,_,_,y in static.rows))
+        sum(trace.losses([0,0],[1,1])).backward()
+        for m in (self.model.memory,self.model.feature_fusion,self.model.lag_predictor):
+            self.assertTrue(any(p.grad is not None and p.grad.norm()>0 for p in m.parameters()))
+        self.assertFalse(any(p.grad is not None for p in exp.teacher.parameters()))
+        exp.native_config,exp.pretraining_protocol = {},{}
+        self.assertEqual(exp.model_export()['model_state_dict'].keys(),exp.teacher.state_dict().keys())
+
     def test_mixed_lengths_pixel_and_grad(self):
         pixel, spatial, motion = self.exp.components(self.data)
         torch.testing.assert_close(pixel, active_clip_loss(self.model, self.data, 42), atol=0, rtol=0)
