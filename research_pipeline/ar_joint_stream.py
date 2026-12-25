@@ -215,7 +215,14 @@ class JointStream(Experiment):
         replay = self.recompute or sum(len(s['video']) for s in samples)>40*16
         reader = self.training_reader() if self.training_reader is not None else None
         coverage = [] if getattr(self.model.backbone,'anatomy',None) is not None else None
-        e,s = parts(samples,*forward(self.model,samples,recompute=replay,ef_reader=reader,coverage=coverage))
+        outputs = forward(self.model,samples,recompute=replay,ef_reader=reader,coverage=coverage)
+        e,s = parts(samples,*outputs)
+        if hasattr(self,'grid_weights'):
+            a,b = self.penalties(samples,outputs)
+            if a is not None:
+                e = e+self.grid_weights[0]*a
+            if b is not None:
+                s = s+self.grid_weights[1]*b
         if coverage:
             from models.anatomy_reader import coverage_loss
             truth = torch.stack([samples[i]['mask'][j] for i,j,_ in ordered_targets(samples)])
