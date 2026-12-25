@@ -1,5 +1,12 @@
 """Joint motion memory on the same patients, temporal origins and pixel shifts as T6."""
 from . import ar_t6
+from models.lag_readout import LagReadout
+
+
+def extra(model):
+    if isinstance(model.ef, LagReadout):
+        return list(model.ef.lag.parameters())
+    return motion_parameters(model.backbone)
 
 
 def motion_parameters(backbone):
@@ -12,7 +19,7 @@ def motion_parameters(backbone):
 
 class MotionTraining(ar_t6.ShiftStream):
     def optimizer_groups(self):
-        motion = motion_parameters(self.model.backbone)
+        motion = extra(self.model)
         new_ids = {id(p) for p in motion}
         groups = super().optimizer_groups()
         for group in groups:
@@ -33,7 +40,9 @@ class MotionTraining(ar_t6.ShiftStream):
 def build(cfg, stage, source, device):
     base = ar_t6.build(cfg, stage, source, device)
     mode = stage['dynamics']
-    if mode == 'contrast':
+    if mode == 'lag':
+        base.model.ef = LagReadout.upgrade(base.model.ef)
+    elif mode == 'contrast':
         base.model.backbone.enable_task_contrast()
     else:
         base.model.backbone.enable_dynamics(mode)
@@ -44,7 +53,7 @@ def build(cfg, stage, source, device):
         writer.bias.fill_(axis['bias'])
     exp = MotionTraining(base.model, base.train, base.val, base.task, base.metadata, True, False)
     option = dict(task_contrast=True) if mode == 'contrast' else dict(dynamics=mode)
-    exp.native_config = dict(base.native_config, **option)
-    exp.metadata['motion'] = dict(mode=mode, read_after_block=12 if mode == 'contrast' else 6, new_lr=1e-4,
-        extra_parameters=sum(p.numel() for p in motion_parameters(exp.model.backbone)))
+    exp.native_config = dict(base.native_config, **({} if mode == 'lag' else option))
+    exp.metadata['motion'] = dict(mode=mode, read_after_block=12 if mode in ('contrast','lag') else 6, new_lr=1e-4,
+        extra_parameters=sum(p.numel() for p in extra(exp.model)))
     return exp

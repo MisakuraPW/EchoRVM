@@ -37,6 +37,9 @@ def load(path,device='cpu'):
     seg.pos_embed = nn.Parameter(pos)
     net = Joint(backbone,TemporalEFReadout(384),seg)
     net.refiner = Refiner()
+    if 'ef.lag.weight' in saved['model']:
+        from models.lag_readout import LagReadout
+        net.ef = LagReadout.upgrade(net.ef)
     if saved['version']==REVISION_VERSION:
         net.ef.revision = nn.Parameter(torch.zeros(3))
     net.load_state_dict(saved['model'],strict=True)

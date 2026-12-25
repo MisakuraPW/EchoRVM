@@ -5,6 +5,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch
+from models import lag_readout
 
 from models import recurrent_delta as motion, forward_temporal_mae, final_temporal_mae, task_contrast
 from research_pipeline import ar_dynamics, ar_joint
@@ -17,7 +18,7 @@ from tools.run_patch8_stage_a import lock_selection, read
 ROOT = recipe.ROOT.with_name('outputs_ar_dynamics')
 COMMON = recipe.COMMON + ['motion.json']
 FORMAL = recipe.FORMAL + ['motion.json']
-ARMS = {'directed': 'BDyn', 'trajectory': 'BCycle', 'contrast': 'CContrast'}
+ARMS = {'directed': 'BDyn', 'trajectory': 'BCycle', 'contrast': 'CContrast', 'lag': 'B7'}
 
 
 def plan(tag, smoke, mode):
@@ -37,7 +38,11 @@ def plan(tag, smoke, mode):
     p['code'].extend(file_hash(f) for f in (__file__, ref.__file__, recipe.__file__, recipe.live.__file__,
         motion.__file__, forward_temporal_mae.__file__, final_temporal_mae.__file__, ar_joint.__file__,
         ar_dynamics.__file__, recipe.report.jr.__file__))
-    if mode == 'trajectory':
+    if mode == 'lag':
+        p['code'].append(file_hash(lag_readout.__file__))
+        p['matched'] = ('T6 + squared differences within latest 32 native tubelets at lags '
+                        '2/4/8/12, projected before positions. No extra recurrent state.')
+    elif mode == 'trajectory':
         p['code'].append(file_hash(fit_cr_cycle.__file__))
         p['matched'] = ('T6 JO + JOD/JA/JF. Four overlapping sectors of relative area and its '
                         'derivative; axis fixed from TRAIN annotation pairs at C12. No masks at inference.')
@@ -79,6 +84,27 @@ def mechanism(net, cfg, smoke):
     ef_data = cfg['data']['ef_recipe']['data']
     train = [c for c in recipe.jf._load_manifest(ef_data['manifest'])['train']
              if c['frames'] >= 128][:(4 if smoke else 32)]
+    if isinstance(net.ef, lag_readout.LagReadout):
+        for j in range(0, len(train), 4):
+            x = torch.stack([recipe.jm.frames(c, 0, 128) for c in train[j:j+4]]).cuda()
+            state, clips = None, []
+            for clip in x.split(16, 1):
+                out = net.backbone.stream_clip(clip, state)
+                state = out['final_state']
+                clips.append(out['frame_outputs'].mean(2))
+                if len(clips) >= 4:
+                    desc = torch.cat(clips[-4:], 1)
+                    if not torch.equal(desc[:, ::2], desc[:, 1::2]):
+                        raise ValueError('Expected repeat expansion')
+                    d = lag_readout.energy(net.ef.project(desc[:, ::2]))
+                    residual = net.ef.lag(d.flatten(1))
+                    counts.append(torch.cat((d.mean(2), residual.square().mean(1, True).sqrt()), 1))
+        mean = torch.cat(counts).mean(0)
+        if not torch.isfinite(mean).all() or not (mean > 0).all():
+            raise ValueError('Inactive B7 residual')
+        return dict(split='train', cases=len(train), stage='JO2', pairs=[30,28,24,20],
+                    cross_pairs=[6,12,24,20], lag_frames=[4,8,16,24], energy=mean[:-1].tolist(),
+                    residual_rms=float(mean[-1]), extra_state=0, extra_parameters=16384)
     reader.observe = record_views if multi else record
     try:
         for j in range(0, len(train), 4):
