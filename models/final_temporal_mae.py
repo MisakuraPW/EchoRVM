@@ -206,7 +206,8 @@ class FinalTemporalMAE(TemporalMAE):
         return pred.permute(0, 1, 3, 2, 4).reshape(b, gt * gh * gw, -1)
 
     def _unroll(self, video, frame_valid=None, reconstruct=False, intervention='normal', reset_interval=0,
-                masks=None, return_local=False, initial_state=None, initial_short=None, streaming=False):
+                masks=None, return_local=False, initial_state=None, initial_short=None, streaming=False,
+                association_valid=None):
         b, frames, c, h, w = video.shape
         if frames < self.local_frames or frames % self.local_frames or (c, h, w) != (self.in_chans, self.img_size, self.img_size):
             raise ValueError('Expected real complete clips [B,T,C,H,W] at native resolution')
@@ -239,8 +240,16 @@ class FinalTemporalMAE(TemporalMAE):
             mask = (masks[:, i] if masks is not None else
                     self.reconstruction_mask(b, video.device, i, order,
                                              asymmetric=frames == 4*self.local_frames)) if reconstruct else None
-            encoded, raw = self.encode_current(clip, mask, previous)
-            pooled = self.write_summary(raw if self.memory_write_source == 'local' else encoded, mask, valid, previous)
+            assoc = getattr(self,'dynamics',None)=='assoc'
+            if assoc:
+                if reconstruct or mask is not None:
+                    raise ValueError('BAssoc is a downstream-only adapter')
+                complete = valid if association_valid is None else valid & association_valid.repeat_interleave(gh*gw,1)
+                encoded, proposed = self.association_step(clip,previous,valid,complete)
+                raw = encoded
+            else:
+                encoded, raw = self.encode_current(clip, mask, previous)
+                pooled = self.write_summary(raw if self.memory_write_source == 'local' else encoded, mask, valid, previous)
             if reconstruct and (i + 1) * self.local_frames > frames - suffix:
                 pred = self._decode(encoded, mask, previous)
                 target = tubelet_patchify(self._normalize_input(clip), self.tubelet_size, self.patch_size)
@@ -251,7 +260,8 @@ class FinalTemporalMAE(TemporalMAE):
                 weight_sum = weight_sum + weight.sum()
                 pred_all.append(pred); target_all.append(target); mask_all.append(mask & valid)
             if self.memory_mode != 'none':
-                _, proposed = self._call(self.memory, pooled, state)
+                if not assoc:
+                    _, proposed = self._call(self.memory, pooled, state)
                 old = torch.zeros_like(proposed) if state is None else state
                 state = torch.where(valid.any(-1)[:, None, None], proposed, old)
                 states.append(state[:, 0] if getattr(self, 'dynamics', None) else state.mean(1))
@@ -313,11 +323,11 @@ class FinalTemporalMAE(TemporalMAE):
     def write_summary(self, encoded, mask, valid, previous):
         return self._pool(encoded, mask, valid)
 
-    def stream_clip(self, video, state=None, short_state=None, frame_valid=None):
+    def stream_clip(self, video, state=None, short_state=None, frame_valid=None, *, association_valid=None):
         if video.shape[1] != self.local_frames:
             raise ValueError('stream_clip needs one complete local clip')
         return self._unroll(video, frame_valid, return_local=True, streaming=True,
-                            initial_state=state, initial_short=short_state)
+                            initial_state=state, initial_short=short_state, association_valid=association_valid)
 
 
 def checkpoint_payload(path):

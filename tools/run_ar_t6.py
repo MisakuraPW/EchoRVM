@@ -126,7 +126,11 @@ def collect(net, datasets, cases, cap, name, *, device='cuda', workers=2):
             for t in range(0,len(batch[order[0]]['video']),16):
                 active = [i for i in order if len(batch[i]['video'])>t]
                 x = torch.stack([batch[i]['video'][t:t+16] for i in active]).to(device)
-                result = net.backbone.stream_clip(x,None if state is None else state[:len(active)])
+                opts = {}
+                if getattr(net.backbone,'dynamics',None)=='assoc':
+                    from models.local_association import tail_options
+                    opts = tail_options(net.backbone,[batch[i]['nframes']-t for i in active],device)
+                result = net.backbone.stream_clip(x,None if state is None else state[:len(active)],**opts)
                 state = result['final_state']
                 pooled = result['frame_outputs'].mean(2).cpu() if j==0 and cases else None
                 for b,i in enumerate(active):

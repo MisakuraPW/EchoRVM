@@ -136,9 +136,23 @@ class ForwardTemporalMAE(FinalTemporalMAE):
         from .recurrent_delta import make_dynamics
         if self.forward_variant != 'mid_read' or self.trend_slot or self.dynamics or self.task_contrast is not None:
             raise ValueError('Dynamics requires a clean single global A-R')
-        self.motion_writer, self.memory, self.feature_fusion = make_dynamics(
-            self.embed_dim, self.memory, self.feature_fusion, mode)
+        if mode == 'assoc':
+            from .local_association import make
+            self.motion_writer = make(self.embed_dim, next(self.parameters()).device)
+        else:
+            self.motion_writer, self.memory, self.feature_fusion = make_dynamics(
+                self.embed_dim, self.memory, self.feature_fusion, mode)
         self.dynamics = mode
+
+    def association_step(self, clip, previous, valid, complete):
+        x = self.patch_embed(self._normalize_input(clip))
+        x = self.run_blocks(x + self.pos_embed.to(x), self.blocks[:self.read_after_block])
+        x, keys, matrix = self.motion_writer.read(self.feature_fusion,x,previous,complete)
+        encoded = self.norm(self.run_blocks(x,self.blocks[self.read_after_block:]))
+        pooled = super().write_summary(encoded,None,valid,previous)
+        _, global_state = self._call(self.memory,pooled,None if previous is None else previous[:,:1])
+        field = self.motion_writer.write(encoded,keys,matrix,complete)
+        return encoded, torch.cat((global_state,field),1)
 
     @property
     def memory_slots(self):

@@ -163,6 +163,18 @@ class Joint(nn.Module):
             if read_states is not None and i:
                 incoming, mask = read_states[i-1]
                 read = torch.where(mask,incoming.to(previous),previous)
+            if getattr(model,'dynamics',None)=='assoc':
+                if read_states is not None:
+                    raise ValueError('BAssoc requires the natural stream')
+                out = model.stream_clip(clip,previous)
+                state = out['final_state']
+                if pooling:
+                    descriptors.append(out['frame_outputs'].mean(2))
+                for row,pos in by_clip[i]:
+                    grids[row,pos] = out['features'][row,(pos-i*16)//2]
+                if collect:
+                    trajectory.append(state)
+                continue
             encoded,raw = model.encode_current(clip,None,read)
             shaped = encoded.reshape(len(clip),8,-1,model.embed_dim)
             reader = getattr(model, 'task_contrast', None)

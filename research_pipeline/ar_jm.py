@@ -73,12 +73,16 @@ class Live:
         return self.reader.storage(self.state) if self.state is not None else 0
 
     @torch.no_grad()
-    def encode(self,x,extra=None):
+    def encode(self,x,extra=None,*,remaining=None):
         if self.closed or x.ndim!=5 or x.shape[1:]!=(16,3,112,112) or x.dtype!=torch.float32:
             raise ValueError('Expect open stream with FP32 [B,16,3,112,112]')
         if self.state is not None and len(x)!=len(self.state):
             raise ValueError('Batch membership changed; reset first')
-        out = self.model.backbone.stream_clip(x,self.state)
+        opts = {}
+        if remaining is not None:
+            from models.local_association import tail_options
+            opts = tail_options(self.model.backbone,remaining,x.device)
+        out = self.model.backbone.stream_clip(x,self.state,**opts)
         self.state = out['final_state']
         self.steps += 1
         logits = self.model.seg(out['features'].flatten(0,1),14)
@@ -98,7 +102,7 @@ class Live:
         if not 0<n<16:
             raise ValueError('Only final partial L16 is accepted')
         x = torch.cat([tail,tail[:,-1:].expand(-1,16-n,-1,-1,-1)],1)
-        masks,_ = self.encode(x)
+        masks,_ = self.encode(x,remaining=[n]*len(x))
         self.closed = True
         return masks[:,:n].clone(),None
 
@@ -122,7 +126,7 @@ def packed(model,samples,extra=None,*,alt_head=None):
         if stream.state is not None:
             stream.state = stream.state[:len(live)]
         x = torch.stack([samples[i]['video'][start:start+16] for i in live]).to(device)
-        masks,desc = stream.encode(x,extra)
+        masks,desc = stream.encode(x,extra,remaining=[samples[i]['nframes']-start for i in live])
         # Only complete arrivals enter the EF FIFO; nothing relies on clinical labels.
         complete = [i for i in live if samples[i]['nframes']>=start+16]
         if complete:

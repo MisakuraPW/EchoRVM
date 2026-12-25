@@ -72,8 +72,13 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
         needed = [(r,i,j,(t-start)//2) for r,i in enumerate(live)
                   for j,t in enumerate(samples[i]['targets']) if start<=t<start+16]
 
-        def step(x,prev,needed=needed):
-            out = net.backbone.stream_clip(x,prev)
+        opts = {}
+        if getattr(net.backbone,'dynamics',None)=='assoc':
+            from models.local_association import tail_options
+            opts = tail_options(net.backbone,[samples[i]['nframes']-start for i in live],device)
+
+        def step(x,prev,needed=needed,opts=opts):
+            out = net.backbone.stream_clip(x,prev,**opts)
             z = out['features']
             planes = z.flatten(0,1) if dense else (
                 torch.stack([z[r,a] for r,_,_,a in needed]) if needed else None)

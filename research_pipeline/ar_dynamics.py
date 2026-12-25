@@ -12,6 +12,8 @@ def extra(model):
 
 
 def motion_parameters(backbone):
+    if getattr(backbone, 'dynamics', None) == 'assoc':
+        return list(backbone.motion_writer.parameters())
     if getattr(backbone, 'task_contrast', None) is not None:
         return [p for p in backbone.task_contrast.parameters() if p.requires_grad]
     reader = backbone.feature_fusion
