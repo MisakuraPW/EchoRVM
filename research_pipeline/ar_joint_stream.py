@@ -53,7 +53,7 @@ class Union(NaturalVideos):
                     seg=sum(bool(r[1]) for r in self.records))
 
 
-def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_reader=None,max_clips=8,state_observer=None):
+def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_reader=None,max_clips=8,state_observer=None,coverage=None):
     """Pack by length. Retirement only drops completed cines at the end of the active batch."""
     if frame_refiner is not None and not dense:
         raise ValueError('Frame correction must process every arrival')
@@ -64,7 +64,7 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
     state,fifo = None,deque(maxlen=4)
     device = next(net.parameters()).device
     pred = [[] for _ in samples]
-    maps = {}
+    maps, fields = {}, {}
     for start in range(0,lengths[0],16):
         k = sum(n>start for n in lengths)
         live = order[:k]
@@ -77,13 +77,19 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
             z = out['features']
             planes = z.flatten(0,1) if dense else (
                 torch.stack([z[r,a] for r,_,_,a in needed]) if needed else None)
-            return out['final_state'],out['frame_outputs'].mean(2),planes
+            q = None
+            if coverage is not None and needed:
+                q = torch.stack([out['occupancy'][r,a] for r,_,_,a in needed])
+            return out['final_state'],out['frame_outputs'].mean(2),planes,q
 
         prev = state[:k] if state is not None else None
         if recompute and torch.is_grad_enabled():
-            state,desc,planes = checkpoint(step,x,prev,use_reentrant=False)
+            state,desc,planes,q = checkpoint(step,x,prev,use_reentrant=False)
         else:
-            state,desc,planes = step(x,prev)
+            state,desc,planes,q = step(x,prev)
+        if q is not None:
+            for l,(_,i,j,_) in enumerate(needed):
+                fields[i,j] = q[l]
         if state_observer is not None:
             state_observer(state,start,live)
         fifo.append(desc)
@@ -117,6 +123,8 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
     if maps:
         z = torch.stack([maps[i,j] for i,j,_ in ordered_targets(samples)])
         logits = z if dense else net.seg(z,14)
+        if coverage is not None:
+            coverage.extend(fields[i,j] for i,j,_ in ordered_targets(samples))
     return [torch.stack(v) if v else None for v in pred],logits
 
 
@@ -201,7 +209,12 @@ class JointStream(Experiment):
     def loss(self,samples):
         replay = self.recompute or sum(len(s['video']) for s in samples)>40*16
         reader = self.training_reader() if self.training_reader is not None else None
-        e,s = parts(samples,*forward(self.model,samples,recompute=replay,ef_reader=reader))
+        coverage = [] if getattr(self.model.backbone,'anatomy',None) is not None else None
+        e,s = parts(samples,*forward(self.model,samples,recompute=replay,ef_reader=reader,coverage=coverage))
+        if coverage:
+            from models.anatomy_reader import coverage_loss
+            truth = torch.stack([samples[i]['mask'][j] for i,j,_ in ordered_targets(samples)])
+            s = s + .02 * coverage_loss(torch.stack(coverage), truth.to(s.device))
         if self.denominators is not None:
             den, = {self.denominators[int(r['sample_id'])] for r in samples}
         else:

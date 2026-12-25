@@ -116,10 +116,14 @@ class ForwardTemporalMAE(FinalTemporalMAE):
                 raise ValueError('Asymmetric masking requires an A-R tube mask with two valid budgets')
         self.dynamics = None
         self.task_contrast = None
+        self.anatomy = None
         if config.get('dynamics'):
             self.enable_dynamics(config['dynamics'])
         if config.get('task_contrast'):
             self.enable_task_contrast()
+        if config.get('anatomy'):
+            from .anatomy_reader import attach
+            attach(self)
 
     def enable_task_contrast(self):
         from .task_contrast import make_contrast

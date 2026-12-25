@@ -5,7 +5,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch
-from models import lag_readout
+from models import lag_readout, anatomy_reader
+from research_pipeline import ar_joint_stream as joint_stream
 
 from models import recurrent_delta as motion, forward_temporal_mae, final_temporal_mae, task_contrast
 from research_pipeline import ar_dynamics, ar_joint
@@ -18,7 +19,8 @@ from tools.run_patch8_stage_a import lock_selection, read
 ROOT = recipe.ROOT.with_name('outputs_ar_dynamics')
 COMMON = recipe.COMMON + ['motion.json']
 FORMAL = recipe.FORMAL + ['motion.json']
-ARMS = {'directed': 'BDyn', 'trajectory': 'BCycle', 'contrast': 'CContrast', 'lag': 'B7'}
+ARMS = {'directed': 'BDyn', 'trajectory': 'BCycle', 'contrast': 'CContrast', 'lag': 'B7',
+        'anatomy': 'C5'}
 
 
 def plan(tag, smoke, mode):
@@ -38,7 +40,11 @@ def plan(tag, smoke, mode):
     p['code'].extend(file_hash(f) for f in (__file__, ref.__file__, recipe.__file__, recipe.live.__file__,
         motion.__file__, forward_temporal_mae.__file__, final_temporal_mae.__file__, ar_joint.__file__,
         ar_dynamics.__file__, recipe.report.jr.__file__))
-    if mode == 'lag':
+    if mode == 'anatomy':
+        p['code'].extend(file_hash(f) for f in (anatomy_reader.__file__, joint_stream.__file__))
+        p['matched'] = ('T6, shared occupancy: additive local spatial signal and log mass plus '
+                        'central second moments on EF tokens. Seg loss adds .02 patch BCE on TRAIN traces.')
+    elif mode == 'lag':
         p['code'].append(file_hash(lag_readout.__file__))
         p['matched'] = ('T6 + squared differences within latest 32 native tubelets at lags '
                         '2/4/8/12, projected before positions. No extra recurrent state.')
@@ -137,6 +143,39 @@ def mechanism(net, cfg, smoke):
         description='Amplitude at fusion only; not an estimate of clinical benefit.')
 
 
+def check_anatomy(exp):
+    """Verify separate main-task gradients, excluding auxiliary supervision."""
+    reader = exp.model.backbone.anatomy
+    samples = []
+    for i in range(min(32, len(exp.train))):
+        sample = exp.train[i]
+        if sample['targets'] and sample['ef'] is not None:
+            samples.append(sample)
+        if len(samples) == 2:
+            break
+    if not samples:
+        raise ValueError('Missing dual-task TRAIN check')
+    stats = []
+    def observe(q, coords, ds, de):
+        stats.append(torch.stack([q.detach().mean(), coords.detach().std(),
+                                  ds.detach().square().mean().sqrt(), de.detach().square().mean().sqrt()]))
+    reader.observe = observe
+    weight = reader.local.weight.requires_grad_(True)
+    try:
+        losses = joint_stream.parts(samples, *joint_stream.forward(exp.model, samples))
+        norms = [torch.autograd.grad(loss, weight, retain_graph=i==0)[0].norm()
+                 for i, loss in enumerate(losses)]
+    finally:
+        reader.observe = None
+        weight.requires_grad_(False)
+    checks = torch.cat((torch.stack(norms), torch.stack(stats).mean(0)))
+    if not torch.isfinite(checks).all() or not (checks > 0).all():
+        raise ValueError('Disconnected C5 reader')
+    return dict(split='train', stage='JO2', cases=len(samples), extra_state=0,
+                extra_parameters=sum(p.numel() for p in reader.parameters()),
+                **dict(zip(('ef_grad','seg_grad','mean_q','coord_std','seg_rms','ef_rms'),checks.tolist())))
+
+
 def run(cfg, p, dest, ckpt):
     lock_selection(dest/'protocol.json', p)
     common, formal = COMMON, FORMAL
@@ -152,7 +191,7 @@ def run(cfg, p, dest, ckpt):
     exp, initial, origin = recipe.joint(cfg, p, dest, ckpt, check_exposure=check_exposure)
     if recipe.je.signature(initial) != read(ref.BASE/'features.json')['initial_jf']:
         raise ValueError('Changed JF initialization')
-    trace = mechanism(exp.model, cfg, p['smoke'])
+    trace = (check_anatomy(exp) if p['mode']=='anatomy' else mechanism(exp.model, cfg, p['smoke']))
     if p['mode'] == 'trajectory':
         trace['axis_after'] = fit_cr_cycle.check(exp, p['smoke'], cal)
     write_json(dest/'motion.json', trace)

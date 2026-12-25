@@ -227,6 +227,7 @@ class FinalTemporalMAE(TemporalMAE):
         order = torch.rand(b, gh * gw, device=video.device).argsort(-1) if reconstruct and masks is None else None
         suffix = min(frames, self.reconstruction_recent_frames)
         pred_all, target_all, mask_all, features, local, states = [], [], [], [], [], []
+        occupancy = []
         frame_final, frame_base, local_base, local_final = [], [], [], []
         loss_sum, weight_sum = video.new_zeros(()), video.new_zeros(())
         for i, clip in enumerate(video.split(self.local_frames, 1)):
@@ -259,7 +260,11 @@ class FinalTemporalMAE(TemporalMAE):
             if not reconstruct:
                 native = encoded.reshape(b, gt, gh * gw, -1) * tv[:, :, None, None]
                 reader = getattr(self, 'task_contrast', None)
-                spatial, temporal = (native, native) if reader is None else reader(native, previous, tv)
+                if getattr(self, 'anatomy', None) is not None:
+                    spatial, temporal, logits = self.anatomy(native, tv)
+                    occupancy.append(logits)
+                else:
+                    spatial, temporal = (native, native) if reader is None else reader(native, previous, tv)
                 features.append(spatial)
                 if return_local:
                     raw = raw.reshape_as(native) * tv[:, :, None, None]
@@ -281,6 +286,8 @@ class FinalTemporalMAE(TemporalMAE):
                           target=torch.cat(target_all, 1), mask=torch.cat(mask_all, 1))
         else:
             result['features'] = torch.cat(features, 1)
+            if occupancy:
+                result['occupancy'] = torch.cat(occupancy, 1)
             if return_local:
                 result.update(local_features=torch.cat(local, 1), frame_outputs=torch.cat(frame_final, 1),
                               frame_base_outputs=torch.cat(frame_base, 1), local_base_outputs=torch.cat(local_base, 1),
