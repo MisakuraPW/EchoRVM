@@ -123,7 +123,7 @@ class Bridge(echo.EchoExperiment):
 
 
 def build(cfg, stage, source, device):
-    if stage['id'] not in ('EBridge', 'ELevels', 'ELatent', 'ERelLag'):
+    if stage['id'] not in ('EBridge', 'ELevels', 'ELatent', 'ERelLag', 'ESeam'):
         raise ValueError('Expected a nested-view SSL arm')
     ref = ar_ec.build(cfg, dict(stage, id='E0'), source, device)
     m = ref.model
@@ -132,12 +132,13 @@ def build(cfg, stage, source, device):
             or m.asymmetric_mask or m.zero_decoder_history):
         raise ValueError('Expected original global A-R400')
     from .ar_rellag import RelLag, attach
-    cls = RelLag if stage['id']=='ERelLag' else Bridge
+    from .ar_seam import Seam
+    cls = {'ERelLag':RelLag,'ESeam':Seam}.get(stage['id'],Bridge)
     exp = cls(m, ref.train, ref.val, 'mae', ref.metadata, True, False)
     exp.native_config, exp.seed, exp.epoch_offset = ref.native_config, ref.seed, ref.epoch_offset
     exp.teacher = deepcopy(m).cpu().eval().requires_grad_(False)
-    if cls is RelLag:
-        attach(m)
+    if cls in (RelLag,Seam):
+        attach(m,seam=cls is Seam)
     exp.calibration = cfg['model']['bridge']
     if ((stage['id'] == 'ELevels') != bool(exp.calibration.get('spatial_block'))
             or (stage['id'] == 'ELatent') != bool(exp.calibration.get('latent_only'))):
@@ -148,4 +149,6 @@ def build(cfg, stage, source, device):
     exp.metadata.update(continuation=exp.pretraining_protocol, loss=stage['id'] + ': nested spatial and temporal alignment')
     if cls is RelLag:
         exp.metadata['loss'] = 'ERelLag: pixel + fixed-lag teacher distance MSE'
+    elif cls is Seam:
+        exp.metadata['loss'] = 'ESeam: pixel + antisymmetric cross-boundary local change MSE'
     return exp

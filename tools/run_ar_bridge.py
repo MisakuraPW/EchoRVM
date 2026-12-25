@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch
 
 from research_pipeline import ar_bridge, ar_ec, mae_execution
-from research_pipeline import ar_rellag
+from research_pipeline import ar_rellag, ar_seam
 from utils.checkpoint import atomic_torch_save
 from research_pipeline.artifacts import digest, file_hash, mark_done, run_lock, verify_done, write_json
 from research_pipeline.config import safe_name, stage_config, validate
@@ -22,6 +22,7 @@ from tools.run_patch8_stage_a import lock_selection, read
 ROOT = ec.FS / 'outputs_ar_bridge'
 ARM = 'EBridge'
 OBJECTIVES = {
+    'ESeam': 'Pixel plus local directional L9 change across adjacent eight-frame halves.',
     'ERelLag': 'Pixel plus student prediction of local block-9 teacher distances at 16/32 frames.',
     'EBridge': 'Pixel plus spatial and temporal alignment at the output.',
     'ELevels': 'Pixel plus spatial alignment at a fixed intermediate block, temporal alignment at the output.',
@@ -55,9 +56,15 @@ def calibrate(cfg):
     m = exp.model.cuda().eval()
     samples = panel(exp)
     lag = stage['id']=='ERelLag'
+    seam = stage['id']=='ESeam'
     stats = {}
     with torch.autocast('cuda', dtype=torch.bfloat16):
-        if lag:
+        if seam:
+            pixel, observer = exp.observe(samples)
+            stats = ar_seam.calibration(exp.teacher,observer,samples)
+            space = observer.loss(stats['rms'])
+            motion = space.new_zeros(())
+        elif lag:
             pixel, observer = exp.observe(samples)
             targets = [torch.cat([y for _,k,_,y in observer.rows if k==j]) for j in range(2)]
             if [len(t) for t in targets] != [3*len(samples),2*len(samples)]:
@@ -84,14 +91,14 @@ def calibrate(cfg):
         squares = {id(p): g.float().square().sum() for p, g in zip(params, grads) if g is not None}
         return torch.stack([sum(squares[id(p)] for p in layer.parameters() if id(p) in squares).sqrt()
                             for layer in (m.memory, m.feature_fusion, m.blocks[6])])
-    base, auxiliary = norms(pixel), norms((1 if lag else .5) * (space + motion))
+    base, auxiliary = norms(pixel), norms((1 if lag or seam else .5) * (space + motion))
     if not all(torch.isfinite(x).all() and x.min() > 0 for x in (base, auxiliary)):
         raise ValueError('No gradient into a recurrent or shared layer')
     # Aim for 20% on the shared block, with <=50% on either recurrent path.
     ratio = base / auxiliary
     weight = min(.25, .2 * float(ratio[2]), .5 * float(ratio[:2].min()))
     reference = None
-    if stage['id'] != ARM and not lag and not cfg['smoke']:
+    if stage['id'] != ARM and not lag and not seam and not cfg['smoke']:
         reference = matched_calibration(samples, exp.teacher)
         weight = reference['weight']
         if not 0 < weight <= .25 or (weight / ratio).max() > 1:
@@ -102,7 +109,10 @@ def calibrate(cfg):
                 gradient_order=['write', 'read', 'block7'], base_grad=base.tolist(),
                 aux_grad=auxiliary.tolist(), scaled_ratio=(weight / ratio).tolist(),
                 panel=digest([(int(s['record_index']), s['frame_indices'].tolist()) for s in samples]))
-    if lag:
+    if seam:
+        info.update(stats,initial_seam=info.pop('initial_spatial'))
+        info.pop('initial_temporal')
+    elif lag:
         info.update(stats,initial_lag16=info.pop('initial_spatial'),initial_lag32=info.pop('initial_temporal'))
     print('TRAIN calibration:', info, flush=True)
     return info
@@ -135,7 +145,7 @@ def run(tag, cfg, dest):
         arm=arm, spatial_block=spatial_block,
         reference=file_hash(ref / 'probes/DONE.json'),
         code=[file_hash(f) for f in (__file__, ar_bridge.__file__, mae_execution.__file__, probes.__file__,
-                                    ar_rellag.__file__)],
+                                    ar_rellag.__file__,ar_seam.__file__)],
         selection='Last TRAIN-only continuation epoch after all-split unlabeled parent; '
                   'VAL-locked EF and segmentation probes. Must pass both E0 and AR400.',
         objective=OBJECTIVES[arm] + ' Frozen nested-view teacher, no additional inference weights.'))
@@ -153,11 +163,11 @@ def run(tag, cfg, dest):
             or any('teacher' in key for key in payload['model'])
             or read(root / arm / 'frozen_integrity.json')['teacher_signature'] != cfg['model']['bridge']['teacher_signature']):
         raise ValueError('Unexpected model export or teacher drift')
-    if arm=='ERelLag':
+    if arm in ('ERelLag','ESeam'):
         clean = payload['model_state_dict']
         keys = {k for k in payload['model'] if k.startswith('lag_predictor.')}
         if len(keys)!=4 or set(payload['model'])-keys!=set(clean):
-            raise ValueError('Invalid ERelLag training head')
+            raise ValueError('Invalid auxiliary training head')
         stripped = path.with_name('backbone.pt')
         parent = file_hash(path)
         if not stripped.exists():
@@ -166,7 +176,7 @@ def run(tag, cfg, dest):
         saved = torch.load(stripped,map_location='cpu',weights_only=False)
         if (saved['parent_sha256']!=parent or saved['model'].keys()!=clean.keys() or
                 any(not torch.equal(v,saved['model'][k]) for k,v in clean.items())):
-            raise ValueError('Stripped ERelLag weights changed')
+            raise ValueError('Stripped backbone weights changed')
         path = stripped
         del saved
     del payload

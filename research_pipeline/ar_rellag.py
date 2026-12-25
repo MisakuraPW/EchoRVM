@@ -10,7 +10,7 @@ from .mae_execution import active_clip_loss
 
 
 @torch.no_grad()
-def local_view(teacher, clip, wide):
+def local_view(teacher, clip, wide, *, unit=True):
     if teacher.training:
         raise ValueError('Frozen local teacher required')
     x = teacher.patch_embed(teacher._normalize_input(clip))
@@ -18,7 +18,8 @@ def local_view(teacher, clip, wide):
     x = x.gather(1, wide[..., None].expand(-1, -1, x.size(-1)))
     x = teacher.run_blocks(x, teacher.blocks[:9]).float()
     x = F.layer_norm(x, (x.size(-1),))
-    return F.normalize(x.reshape(len(clip),8,38,-1),dim=-1)
+    x = x.reshape(len(clip),8,38,-1)
+    return F.normalize(x,dim=-1) if unit else x
 
 
 def distance(x, old):
@@ -56,9 +57,11 @@ class Targets:
 
 
 class RelLag(Bridge):
+    observer_cls = Targets
+
     def observe(self, samples):
         self.teacher.to(next(self.model.parameters()).device)
-        observer = Targets(self.teacher,self.model.lag_predictor,len(samples))
+        observer = self.observer_cls(self.teacher,self.model.lag_predictor,len(samples))
         seed = self.seed + int(self.train.dataset.epoch.value)*1000003
         pixel = active_clip_loss(self.model,samples,seed,observer=observer)
         return pixel, observer
@@ -77,8 +80,9 @@ class RelLag(Bridge):
         return out
 
 
-def attach(model):
+def attach(model, *, seam=False):
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(42)
-        head = nn.Sequential(nn.LayerNorm(model.embed_dim),nn.Linear(model.embed_dim,2))
+        head = nn.Sequential(nn.LayerNorm(model.embed_dim),
+                             nn.Linear(model.embed_dim,model.embed_dim if seam else 2))
     model.lag_predictor = head.to(next(model.parameters()))

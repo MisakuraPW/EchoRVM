@@ -35,6 +35,37 @@ class TestBridge(unittest.TestCase):
         self.assertFalse(mask.gather(1, indices).any())
         torch.testing.assert_close(wide.gather(1, pos), indices)
 
+    def test_seam(self):
+        from research_pipeline.ar_rellag import attach,local_view
+        from research_pipeline.ar_seam import Seam,seam_target
+        exp = Seam(self.model,self.exp.train,None,'mae',{},True,False)
+        exp.teacher,exp.seed = self.exp.teacher,42
+        attach(self.model,seam=True)
+        exp.calibration = dict(rms=.3,weight=.1)
+        u,v = self.data[0]['video'][None].expand(-1,-1,3,-1,-1).split(8,1)
+        order = torch.rand(1,49).argsort(1)
+        idx = (order[:,:19].sort(1).values[:,None,:]+torch.arange(8)[None,:,None]*49).flatten(1)
+        _,wide,pos = nested_view(order,idx,8,38)
+        def change(a,b):
+            z = local_view(exp.teacher,torch.cat((a,b),1),wide,unit=False)
+            return z[:,4:]-z[:,:4]
+        target = seam_target(exp.teacher,u,v,wide,pos)
+        self.assertTrue(target.norm()>0)
+        self.assertFalse(seam_target(exp.teacher,u,u,wide,pos).any())
+        torch.testing.assert_close(target,-seam_target(exp.teacher,v,u,wide,pos))
+        torch.testing.assert_close(target,((change(u,v)-change(v,u))*.5)[:,:,pos[0,:19]])
+        pixel,obs = exp.observe(self.data)
+        self.assertEqual(sum(len(ids) for ids,_,_ in obs.rows),6)
+        torch.testing.assert_close(pixel,active_clip_loss(self.model,self.data,42))
+        torch.testing.assert_close(exp.loss(self.data),torch.stack([exp.loss([s]) for s in self.data]).mean())
+        changed = deepcopy(self.data)
+        changed[1]['video'][32:] = 0
+        torch.testing.assert_close(obs.rows[0],exp.observe(changed)[1].rows[0])
+        obs.loss(.3).backward()
+        for m in (self.model.memory,self.model.feature_fusion,self.model.lag_predictor):
+            self.assertTrue(any(p.grad is not None and p.grad.norm()>0 for p in m.parameters()))
+        self.assertFalse(any(p.grad is not None for p in exp.teacher.parameters()))
+
     def test_relative_lags(self):
         from research_pipeline.ar_rellag import attach, RelLag
         exp = RelLag(self.model,self.exp.train,None,'mae',{},True,False)
