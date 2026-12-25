@@ -170,6 +170,7 @@ def reduce(rows,anchor):
 class JointStream(Experiment):
     recompute = False
     denominators = None
+    training_reader = None
 
     def optimizer_groups(self):
         groups = [[],[]]
@@ -199,7 +200,8 @@ class JointStream(Experiment):
 
     def loss(self,samples):
         replay = self.recompute or sum(len(s['video']) for s in samples)>40*16
-        e,s = parts(samples,*forward(self.model,samples,recompute=replay))
+        reader = self.training_reader() if self.training_reader is not None else None
+        e,s = parts(samples,*forward(self.model,samples,recompute=replay,ef_reader=reader))
         if self.denominators is not None:
             den, = {self.denominators[int(r['sample_id'])] for r in samples}
         else:
