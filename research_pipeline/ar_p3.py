@@ -7,6 +7,7 @@ from .artifacts import digest, file_hash
 
 SSL = 'b2a06c2f7f8f61b58089053906aebecb4525c1f71309969c2fe3ce85cacfcecb'
 VERSION = 'P3.fullmass.rawmargin.v1'
+TWIN_VERSION = 'R4.fullmass.twin.v1'
 DETAIL_VERSION = 'U3.fullmass.signed.v1'
 
 
@@ -48,7 +49,8 @@ class Once(ar_t6.jo.StartStream):
         return info
 
     def loss(self,samples):
-        pred,z = js.forward(self.model,samples,ef_reader=FullMass(),
+        ranks = {} if getattr(self.model.backbone,'dynamics',None)=='twin' else None
+        pred,z = js.forward(self.model,samples,ef_reader=FullMass(),ranks=ranks,
             recompute=self.recompute or sum(len(s['video']) for s in samples)>640)
         e,s = js.parts(samples,pred,z)
         f = final_loss(self.model,samples,z) if s is not None else None
@@ -59,6 +61,9 @@ class Once(ar_t6.jo.StartStream):
         loss = js.scaled(samples,(e,None if s is None else (s+f)/2),den)
         self.last_metrics = {k:v.detach() if v is not None else loss.new_zeros(()) for k,v in
                              zip(('ef_component','base_dice_loss','final_dice_loss'),(e,s,f))}
+        if ranks:
+            from models.twin_state import order_loss
+            loss = loss+.05*order_loss(samples,ranks)
         return loss
 
     def evaluate_batch(self,samples,boundaries=False):
@@ -69,7 +74,7 @@ class Once(ar_t6.jo.StartStream):
 
 
 def build(cfg,stage,source,device):
-    if stage['id'] not in ('P3','U3') or file_hash(source)!=SSL:
+    if stage['id'] not in ('P3','U3','R4') or file_hash(source)!=SSL:
         raise ValueError('Only A-R epoch 400 accepted')
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
     data = cfg['data']
@@ -81,6 +86,9 @@ def build(cfg,stage,source,device):
     net.refiner = Refiner()
     if stage['id']=='U3':
         attach(net)
+    if stage['id']=='R4':
+        from models.twin_state import Twin
+        net.backbone = Twin(net.backbone)
     net.requires_grad_(True)
     net.ef.history_type.requires_grad_(False)
     net.ef.full_mass = True
@@ -100,6 +108,8 @@ def build(cfg,stage,source,device):
                 ef_init=a.metadata['head_transfer'],seg_init=b.metadata['head_transfer'],
                 ssl_data_exposure=a.metadata['ssl_data_exposure'],checkpointing=True,
                 loss='0.5*(EF/4+(raw+final)/.16); T6 origins; 8 EF clips; later masks retained')
+    if stage['id']=='R4':
+        meta['loss'] += '; .05 TRAIN pair rank, two 384 states, rank/contrast LR 3e-5'
     exp = Once(net.to(device),train,val,'joint',meta,True,False)
     exp.native_config = a.native_config
     return exp
@@ -107,7 +117,7 @@ def build(cfg,stage,source,device):
 
 def load(path,device):
     obj = torch.load(path,map_location='cpu',weights_only=True)
-    if obj['version'] not in (VERSION,DETAIL_VERSION) or obj['source']!=SSL:
+    if obj['version'] not in (VERSION,DETAIL_VERSION,TWIN_VERSION) or obj['source']!=SSL:
         raise ValueError('Not P3')
     backbone = live.ForwardTemporalMAE(**obj['config'])
     live.prune(backbone)
@@ -123,5 +133,8 @@ def load(path,device):
     model.refiner = Refiner()
     if obj['version']==DETAIL_VERSION:
         attach(model)
+    if obj['version']==TWIN_VERSION:
+        from models.twin_state import Twin
+        model.backbone = Twin(model.backbone)
     model.load_state_dict(obj['model'],strict=True)
     return model.eval().requires_grad_(False).to(device)

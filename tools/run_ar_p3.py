@@ -21,7 +21,7 @@ def plan(tag,smoke,arm='P3'):
     assert file_hash(ref.CKPT/'T6.pt')==ref.SOURCE and verify_done(ref.BASE)
     baseline = read(ref.BASE/'val.json')['metrics']['T6']
     anchor = dict(instant=baseline['instant'],dice=baseline['dice_mean'])
-    root = ROOT if arm=='P3' else ROOT.with_name('outputs_ar_u3')
+    root = ROOT.with_name('outputs_ar_'+arm.lower())
     cfg.update(adapter='research_pipeline.ar_p3:build',run=dict(root=str(root),tag=tag+('_smoke' if smoke else '')),
                stages=[dict(id=arm,kind='joint',mode='finetune',source=stage['template'],anchor=anchor)])
     cfg['training'].update(epochs=1 if smoke else 20,patience=None if smoke else 6,
@@ -38,13 +38,19 @@ def probe(exp):
     i = next(i for i,(_,ts,n,_) in enumerate(exp.train.records)
              if exp.train.labels[i] is not None and ts and 128<=n<=224)
     samples = [exp.train[i]]
+    twin = getattr(net.backbone,'dynamics',None)=='twin'
+    if twin:
+        samples = [next(s for s in (exp.train[j] for j,(_,targets,n,_) in enumerate(exp.train.records)
+                   if exp.train.labels[j] is not None and targets and 128<=n<=224)
+                   if max(s['targets'])>=16 and s['targets'][0]//2!=s['targets'][1]//2)]
     opt = torch.optim.AdamW(exp.optimizer_groups(),weight_decay=.01)
     check = {}
     detail = hasattr(net,'pair_detail')
     for step in range(3 if detail else 2):
         opt.zero_grad(set_to_none=True)
         reader = p3.FullMass(trace=True)
-        pred,z = p3.js.forward(net,samples,recompute=True,ef_reader=reader)
+        ranks = {} if twin else None
+        pred,z = p3.js.forward(net,samples,recompute=True,ef_reader=reader,ranks=ranks)
         f = p3.final_loss(net,samples,z)
         with torch.no_grad():
             actual,_ = p3.live.packed(net,samples)
@@ -62,7 +68,17 @@ def probe(exp):
             check['u3_seg'] = float(net.pair_detail.mask.weight.norm().detach())
             check['u3_patch'] = float(torch.autograd.grad(f,net.pair_detail.patch.weight,retain_graph=True)[0].norm())
         e,s = p3.js.parts(samples,pred,z)
-        (e/4+(s+f)/.16).backward()
+        loss = e/4+(s+f)/.16
+        if twin:
+            from models.twin_state import order_loss
+            loss = loss+.05*order_loss(samples,ranks)
+            if step==1:
+                for key,task in [('ef',pred[0][4]),('seg',f)]:
+                    gradients = torch.autograd.grad(task,[net.backbone.rank[-1].weight,*net.backbone.memory.parameters()],
+                                                    retain_graph=True,allow_unused=True)
+                    check[key+'_rank'] = float(gradients[0].norm())
+                    check[key+'_state'] = float(sum(g.square().sum() for g in gradients[1:] if g is not None).sqrt())
+        loss.backward()
         torch.nn.utils.clip_grad_norm_(net.parameters(),1.,error_if_nonfinite=True)
         opt.step()
     assert all(0<v<float('inf') for v in check.values()),check
@@ -142,7 +158,8 @@ def run(cfg,smoke):
             snap = torch.load(best,map_location='cpu',weights_only=False)
             path = paths['ckpt']/(arm+'.pt')
             if not path.exists():
-                atomic_torch_save(dict(version=p3.VERSION if arm=='P3' else p3.DETAIL_VERSION,model=snap['model'],source=p3.SSL,
+                version = dict(P3=p3.VERSION,U3=p3.DETAIL_VERSION,R4=p3.TWIN_VERSION)[arm]
+                atomic_torch_save(dict(version=version,model=snap['model'],source=p3.SSL,
                                        config=exp.native_config,eps=exp.model.seg.norm.eps),path)
             candidate = p3.load(path,'cuda')
             assert all(torch.equal(v.cpu(),snap['model'][k]) for k,v in candidate.state_dict().items())
@@ -153,7 +170,18 @@ def run(cfg,smoke):
             manifest = p3.js._load_manifest(cfg['data']['ef_recipe']['data']['manifest'])
             case = next(c for c in manifest['train'] if c['frames']>=256)
             x = report.jm.frames(case,0,256)[None].cuda()
-            write_json(dest/'mirror.json',report.jr.mirror(candidate,candidate,x) if arm=='P3' else detail_mirror(candidate,x))
+            trace = []
+            if arm=='R4':
+                def record(w,state,logits):
+                    trace.append(dict(key0=float(w.mean()),token_std=float(w.std(1,unbiased=False).mean()),
+                         separation=float((state[:,0]-state[:,1]).square().mean().sqrt()),
+                         write_std=float(logits.sigmoid().std(1,unbiased=False).mean())))
+                candidate.backbone.observe = record
+            mirror = detail_mirror(candidate,x) if arm=='U3' else report.jr.mirror(candidate,candidate,x)
+            if arm=='R4':
+                candidate.backbone.observe = None
+                mirror['train_first_256_clip_reads'] = trace[::2]
+            write_json(dest/'mirror.json',mirror)
             models = dict(JR=p3.live.load(ref.CKPT/'T6.pt','cuda'),JAlign=candidate)
             anchor = cfg['stages'][0]['anchor']
             if not (dest/'val.json').exists():
@@ -173,7 +201,7 @@ if __name__=='__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('action',choices=['plan','smoke','run'])
     parser.add_argument('--tag',required=True,type=report.safe_name)
-    parser.add_argument('--arm',choices=['P3','U3'],default='P3')
+    parser.add_argument('--arm',choices=['P3','U3','R4'],default='P3')
     args = parser.parse_args()
     cfg = plan(args.tag,args.action=='smoke',args.arm)
     if args.action!='plan':

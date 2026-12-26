@@ -53,7 +53,7 @@ class Union(NaturalVideos):
                     seg=sum(bool(r[1]) for r in self.records))
 
 
-def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_reader=None,max_clips=8,state_observer=None,coverage=None):
+def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_reader=None,max_clips=8,state_observer=None,coverage=None,ranks=None):
     """Pack by length. Retirement only drops completed cines at the end of the active batch."""
     if frame_refiner is not None and not dense:
         raise ValueError('Frame correction must process every arrival')
@@ -76,6 +76,8 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
                   for j,t in enumerate(samples[i]['targets']) if start<=t<start+16]
 
         opts = {}
+        if getattr(net.backbone,'dynamics',None)=='twin':
+            opts['remaining'] = [samples[i]['nframes']-start for i in live]
         if getattr(net.backbone,'dynamics',None) in ('assoc','regional','weighted'):
             from models.local_association import tail_options
             opts = tail_options(net.backbone,[samples[i]['nframes']-start for i in live],device)
@@ -87,6 +89,8 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
             planes = z.flatten(0,1) if dense else (
                 torch.stack([z[r,a] for r,_,_,a in needed]) if needed else None)
             q = None
+            if ranks is not None and needed:
+                q = torch.stack([out['rank_logits'][r,a] for r,_,_,a in needed])
             if coverage is not None and needed:
                 q = torch.stack([out['occupancy'][r,a] for r,_,_,a in needed])
             desc = out['frame_outputs'].mean(2)
@@ -107,6 +111,8 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
                     corrections[i,j] = q[l] if samples[i]['targets'][j]%2 else -q[l]
                 else:
                     fields[i,j] = q[l]
+                    if ranks is not None:
+                        ranks[i,j] = q[l]
         if state_observer is not None:
             state_observer(state,start,live)
         fifo.append(desc)

@@ -87,6 +87,8 @@ class Live:
         if remaining is not None:
             from models.local_association import tail_options
             opts = tail_options(self.model.backbone,remaining,x.device)
+            if getattr(self.model.backbone,'dynamics',None)=='twin':
+                opts['remaining'] = remaining
         out = self.model.backbone.stream_clip(x,self.state,**opts)
         self.state = out['final_state']
         self.steps += 1
