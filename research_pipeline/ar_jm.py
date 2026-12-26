@@ -50,7 +50,8 @@ def load(path,device='cpu'):
 def expected_live_bytes(model):
     """Single FP32 stream: three projected clips, retired mean/mass, and state."""
     slots = 2 if getattr(model.backbone, 'dynamics', None) else 1
-    return 4 * (3 * 8 * 64 + 64 + 1 + slots * 384)
+    length = 16 if getattr(model.ef,'individual_frames',False) else 8
+    return 4 * (3 * length * 64 + 64 + 1 + slots * 384)
 
 
 class Live:
@@ -86,6 +87,14 @@ class Live:
         self.state = out['final_state']
         self.steps += 1
         logits = self.model.seg(out['features'].flatten(0,1),14)
+        if hasattr(self.model,'pair_detail'):
+            if extra is not None or not self.reader.head.individual_frames:
+                raise ValueError('Pair detail requires a dedicated 16-row stream')
+            module = self.model.pair_detail
+            desc,h = module(x,out['features'],out['frame_outputs'].mean(2),
+                            [16]*len(x) if remaining is None else remaining)
+            m = module.dense(x,h,logits,self.model.refiner)
+            return m.reshape(len(x),16,112,112)>0,desc
         masks = self.model.refiner.dense(x,logits).reshape(len(x),16,112,112)>0
         if extra is not None:
             masks = torch.stack([masks,extra.dense(x,logits).reshape_as(masks)>0],2)

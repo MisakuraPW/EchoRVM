@@ -7,6 +7,14 @@ from .artifacts import digest, file_hash
 
 SSL = 'b2a06c2f7f8f61b58089053906aebecb4525c1f71309969c2fe3ce85cacfcecb'
 VERSION = 'P3.fullmass.rawmargin.v1'
+DETAIL_VERSION = 'U3.fullmass.signed.v1'
+
+
+def attach(net):
+    from models.pair_detail import PairDetail
+    with torch.random.fork_rng(devices=[]):
+        net.pair_detail = PairDetail()
+    net.ef.individual_frames = True
 
 
 class Refiner(ar_jf.Refiner):
@@ -27,9 +35,12 @@ def final_loss(net,samples,z):
 
 class Once(ar_t6.jo.StartStream):
     def optimizer_groups(self):
-        return [dict(params=[p for p in module.parameters() if p.requires_grad],lr=lr)
+        groups = [dict(params=[p for p in module.parameters() if p.requires_grad],lr=lr)
                 for module,lr in [(self.model.backbone,3e-5),(self.model.seg,3e-5),
                                   (self.model.ef,1e-4),(self.model.refiner,3e-4)]]
+        if hasattr(self.model,'pair_detail'):
+            groups.append(dict(params=list(self.model.pair_detail.parameters()),lr=1e-4))
+        return groups
 
     def before_epoch(self,epoch,cfg,selection,beat):
         info = super().before_epoch(epoch,cfg,selection,beat)
@@ -58,7 +69,7 @@ class Once(ar_t6.jo.StartStream):
 
 
 def build(cfg,stage,source,device):
-    if stage['id']!='P3' or file_hash(source)!=SSL:
+    if stage['id'] not in ('P3','U3') or file_hash(source)!=SSL:
         raise ValueError('Only A-R epoch 400 accepted')
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
     data = cfg['data']
@@ -68,6 +79,8 @@ def build(cfg,stage,source,device):
     net = js.Joint(a.backbone,a.model.head,b.model.head)
     live.prune(net.backbone)
     net.refiner = Refiner()
+    if stage['id']=='U3':
+        attach(net)
     net.requires_grad_(True)
     net.ef.history_type.requires_grad_(False)
     net.ef.full_mass = True
@@ -94,7 +107,7 @@ def build(cfg,stage,source,device):
 
 def load(path,device):
     obj = torch.load(path,map_location='cpu',weights_only=True)
-    if obj['version']!=VERSION or obj['source']!=SSL:
+    if obj['version'] not in (VERSION,DETAIL_VERSION) or obj['source']!=SSL:
         raise ValueError('Not P3')
     backbone = live.ForwardTemporalMAE(**obj['config'])
     live.prune(backbone)
@@ -108,5 +121,7 @@ def load(path,device):
     model = js.Joint(backbone,live.TemporalEFReadout(384),head)
     model.ef.full_mass = True
     model.refiner = Refiner()
+    if obj['version']==DETAIL_VERSION:
+        attach(model)
     model.load_state_dict(obj['model'],strict=True)
     return model.eval().requires_grad_(False).to(device)

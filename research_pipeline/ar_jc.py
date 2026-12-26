@@ -85,7 +85,8 @@ class Stream:
 
     @torch.no_grad()
     def push(self,desc):
-        if desc.ndim!=3 or desc.shape[1:]!=(16 if self.mode=='raw' else 8,384):
+        individual = self.mode=='projected' and getattr(self.head,'individual_frames',False)
+        if desc.ndim!=3 or desc.shape[1:]!=(16 if self.mode=='raw' or individual else 8,384):
             raise ValueError('Expected one real L16 with repeat or native descriptors')
         if self.mode=='folded':
             out = self.fold(self.head.project(desc))
@@ -101,7 +102,7 @@ class Stream:
                     self.d.append(latest)
                     return None
                 native = torch.cat((*self.d,latest),1)
-                z = native.repeat_interleave(2,dim=1)
+                z = native if individual else native.repeat_interleave(2,dim=1)
                 self.d.append(latest)
             x = self.head.norm(z+self.pos)
             a = self.head.score(x)

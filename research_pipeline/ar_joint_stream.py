@@ -64,7 +64,10 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
     state,fifo = None,deque(maxlen=4)
     device = next(net.parameters()).device
     pred = [[] for _ in samples]
-    maps, fields = {}, {}
+    maps, fields, corrections = {}, {}, {}
+    detail = getattr(net,'pair_detail',None)
+    if detail is not None and (dense or coverage is not None):
+        raise ValueError('Use Live for dense pair-detail inference')
     for start in range(0,lengths[0],16):
         k = sum(n>start for n in lengths)
         live = order[:k]
@@ -77,7 +80,8 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
             from models.local_association import tail_options
             opts = tail_options(net.backbone,[samples[i]['nframes']-start for i in live],device)
 
-        def step(x,prev,needed=needed,opts=opts):
+        remaining = [samples[i]['nframes']-start for i in live] if detail is not None else None
+        def step(x,prev,needed=needed,opts=opts,remaining=remaining):
             out = net.backbone.stream_clip(x,prev,**opts)
             z = out['features']
             planes = z.flatten(0,1) if dense else (
@@ -85,7 +89,12 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
             q = None
             if coverage is not None and needed:
                 q = torch.stack([out['occupancy'][r,a] for r,_,_,a in needed])
-            return out['final_state'],out['frame_outputs'].mean(2),planes,q
+            desc = out['frame_outputs'].mean(2)
+            if detail is not None:
+                desc,h = detail(x,z,desc,remaining)
+                if needed:
+                    q = detail.adjustment(torch.stack([h[r,a] for r,_,_,a in needed]))
+            return out['final_state'],desc,planes,q
 
         prev = state[:k] if state is not None else None
         if recompute and torch.is_grad_enabled():
@@ -94,7 +103,10 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
             state,desc,planes,q = step(x,prev)
         if q is not None:
             for l,(_,i,j,_) in enumerate(needed):
-                fields[i,j] = q[l]
+                if detail is not None:
+                    corrections[i,j] = q[l] if samples[i]['targets'][j]%2 else -q[l]
+                else:
+                    fields[i,j] = q[l]
         if state_observer is not None:
             state_observer(state,start,live)
         fifo.append(desc)
@@ -128,6 +140,9 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
     if maps:
         z = torch.stack([maps[i,j] for i,j,_ in ordered_targets(samples)])
         logits = z if dense else net.seg(z,14)
+        if detail is not None:
+            delta = torch.stack([corrections[i,j] for i,j,_ in ordered_targets(samples)])
+            logits = torch.stack([logits[:,0],logits[:,1]+delta],1)
         if coverage is not None:
             coverage.extend(fields[i,j] for i,j,_ in ordered_targets(samples))
     return [torch.stack(v) if v else None for v in pred],logits
