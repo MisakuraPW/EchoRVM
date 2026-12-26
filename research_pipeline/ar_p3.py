@@ -1,0 +1,112 @@
+"""Single training stage from A-R400. No downstream warm start."""
+import torch
+from torch import nn
+from . import ar_joint_stream as js, ar_jm as live, ar_t6, ar_jf
+from .ar_jalign import FullMass
+from .artifacts import digest, file_hash
+
+SSL = 'b2a06c2f7f8f61b58089053906aebecb4525c1f71309969c2fe3ce85cacfcecb'
+VERSION = 'P3.fullmass.rawmargin.v1'
+
+
+class Refiner(ar_jf.Refiner):
+    def forward(self,image,margin):
+        corrected,u = super().forward(image,margin)
+        # Remove the old clipped base, not its trainable edge contribution.
+        return margin+(corrected-margin.clamp(-2,2)),u
+
+
+def final_loss(net,samples,z):
+    labelled = [s for s in samples if s['targets']]
+    with torch.autocast(z.device.type,enabled=False):
+        image = ar_jf.targets(labelled,z.device)
+        m = z.float()[:,1]-z.float()[:,0]
+        out,_ = net.refiner(image,m)
+        return js.objective(torch.stack([torch.zeros_like(out),out],1),labelled)
+
+
+class Once(ar_t6.jo.StartStream):
+    def optimizer_groups(self):
+        return [dict(params=[p for p in module.parameters() if p.requires_grad],lr=lr)
+                for module,lr in [(self.model.backbone,3e-5),(self.model.seg,3e-5),
+                                  (self.model.ef,1e-4),(self.model.refiner,3e-4)]]
+
+    def before_epoch(self,epoch,cfg,selection,beat):
+        info = super().before_epoch(epoch,cfg,selection,beat)
+        info.update(ef_lr=1e-4,seg_lr=3e-5,refiner_lr=3e-4)
+        return info
+
+    def loss(self,samples):
+        pred,z = js.forward(self.model,samples,ef_reader=FullMass(),
+            recompute=self.recompute or sum(len(s['video']) for s in samples)>640)
+        e,s = js.parts(samples,pred,z)
+        f = final_loss(self.model,samples,z) if s is not None else None
+        if self.denominators is None:
+            den = len(samples),sum(r['ef'] is not None for r in samples),sum(bool(r['targets']) for r in samples)
+        else:
+            den, = {self.denominators[int(r['sample_id'])] for r in samples}
+        loss = js.scaled(samples,(e,None if s is None else (s+f)/2),den)
+        self.last_metrics = {k:v.detach() if v is not None else loss.new_zeros(()) for k,v in
+                             zip(('ef_component','base_dice_loss','final_dice_loss'),(e,s,f))}
+        return loss
+
+    def evaluate_batch(self,samples,boundaries=False):
+        device = next(self.model.parameters()).device
+        with torch.autocast(device.type,enabled=False):
+            rows = js.rows_for(samples,*live.packed(self.model,samples))
+        return next(self.model.parameters()).new_zeros(()),rows
+
+
+def build(cfg,stage,source,device):
+    if stage['id']!='P3' or file_hash(source)!=SSL:
+        raise ValueError('Only A-R epoch 400 accepted')
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
+    data = cfg['data']
+    ef,seg = data['ef_recipe'],data['seg_recipe']
+    a = js.build_spatial(ef,ef['stage'],source,device)
+    b = js.build_coverage(seg,seg['stage'],source,device)
+    net = js.Joint(a.backbone,a.model.head,b.model.head)
+    live.prune(net.backbone)
+    net.refiner = Refiner()
+    net.requires_grad_(True)
+    net.ef.history_type.requires_grad_(False)
+    net.ef.full_mass = True
+    assert not net.ef.regress[-1].weight.count_nonzero()
+    sm = js._load_manifest(seg['data']['coverage_manifest'])
+    em = js._load_manifest(ef['data']['manifest'])
+    if 'test' in sm or 'test' in em:
+        raise ValueError('Unexpected heldout manifest')
+    train = ar_t6.Shifted(js.Union(sm,em,'train',42,seg['data']['augmentation'],limit=data.get('patient_cap')))
+    val = js.Union(sm,em,'val',42,limit=data.get('patient_cap'))
+    assert not {r[0] for r in train.records}&{r[0] for r in val.records}
+    if not cfg['smoke']:
+        assert (len(train),sum(y is not None for y in train.labels),sum(len(r[1]) for r in train.records),
+                val.stats()['seg'],val.stats()['ef128'])==(7465,7427,14920,1288,1131)
+    meta = dict(anchor=stage['anchor'],data_files={**a.metadata['data_files'],**b.metadata['data_files']},
+                train_hash=digest(train.records),val_hash=digest(val.records),initialization=SSL,
+                ef_init=a.metadata['head_transfer'],seg_init=b.metadata['head_transfer'],
+                ssl_data_exposure=a.metadata['ssl_data_exposure'],checkpointing=True,
+                loss='0.5*(EF/4+(raw+final)/.16); T6 origins; 8 EF clips; later masks retained')
+    exp = Once(net.to(device),train,val,'joint',meta,True,False)
+    exp.native_config = a.native_config
+    return exp
+
+
+def load(path,device):
+    obj = torch.load(path,map_location='cpu',weights_only=True)
+    if obj['version']!=VERSION or obj['source']!=SSL:
+        raise ValueError('Not P3')
+    backbone = live.ForwardTemporalMAE(**obj['config'])
+    live.prune(backbone)
+    head = live.ViTPatchSegDecoder(384,2,14)
+    for layer in head.modules():
+        if isinstance(layer,nn.LayerNorm):
+            layer.eps = obj['eps']
+    pos = head.pos_embed
+    del head.pos_embed
+    head.pos_embed = nn.Parameter(pos)
+    model = js.Joint(backbone,live.TemporalEFReadout(384),head)
+    model.ef.full_mass = True
+    model.refiner = Refiner()
+    model.load_state_dict(obj['model'],strict=True)
+    return model.eval().requires_grad_(False).to(device)

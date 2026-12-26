@@ -1,0 +1,157 @@
+"""P3: A-R400 to one common VAL checkpoint, locked full video evaluation."""
+import argparse
+import sys
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+
+import torch
+from research_pipeline import ar_p3 as p3
+from research_pipeline.artifacts import layout, file_hash, run_lock, mark_done, verify_done, write_json
+from tools import run_ar_t11 as ref, run_ar_jalign as report, run_ar_joint_stream as parent
+from tools.run_patch8_stage_a import read,lock_selection
+from utils.checkpoint import atomic_torch_save
+
+ROOT = parent.FS/'outputs_ar_p3'
+
+
+def plan(tag,smoke):
+    cfg,_ = parent.plan(tag,smoke)
+    stage = cfg['stages'][0]
+    assert file_hash(stage['template'])==p3.SSL and file_hash(ref.BASE/'DONE.json')==ref.SEAL
+    assert file_hash(ref.CKPT/'T6.pt')==ref.SOURCE and verify_done(ref.BASE)
+    baseline = read(ref.BASE/'val.json')['metrics']['T6']
+    anchor = dict(instant=baseline['instant'],dice=baseline['dice_mean'])
+    cfg.update(adapter='research_pipeline.ar_p3:build',run=dict(root=str(ROOT),tag=tag+('_smoke' if smoke else '')),
+               stages=[dict(id='P3',kind='joint',mode='finetune',source=stage['template'],anchor=anchor)])
+    cfg['training'].update(epochs=1 if smoke else 20,patience=None if smoke else 6,
+        min_epochs=0 if smoke else 10,lr=3e-5,warmup_epochs=0 if smoke else 4,
+        lr_schedule='cosine',tensorboard=False)
+    cfg['runtime'].update(batch_candidates=[2,4,8],thread_candidates=[2],checkpoint_candidates=[False],
+                          probe_updates=3,probe_warmup_updates=1,min_free_gb=8)
+    return report.validate(cfg)
+
+
+def probe(exp):
+    net = exp.model.eval()
+    exp.train.set_epoch(0)
+    i = next(i for i,(_,ts,n,_) in enumerate(exp.train.records)
+             if exp.train.labels[i] is not None and ts and 128<=n<=224)
+    samples = [exp.train[i]]
+    opt = torch.optim.AdamW(exp.optimizer_groups(),weight_decay=.01)
+    check = {}
+    for step in range(2):
+        opt.zero_grad(set_to_none=True)
+        reader = p3.FullMass(trace=True)
+        pred,z = p3.js.forward(net,samples,recompute=True,ef_reader=reader)
+        f = p3.final_loss(net,samples,z)
+        with torch.no_grad():
+            actual,_ = p3.live.packed(net,samples)
+            torch.testing.assert_close(pred[0],actual[0][:len(pred[0])],atol=.0001,rtol=0)
+        if not step:
+            g = torch.autograd.grad(f,[net.seg.head.weight,net.refiner.layers[-1].weight],retain_graph=True)
+            check.update(seg=float(g[0].norm()),jf=float(g[1].norm()))
+        else:
+            g = torch.autograd.grad(pred[0][4],[reader.trace[0],*net.backbone.memory.parameters()],
+                                    allow_unused=True,retain_graph=True)
+            check.update(retired=float(g[0][:,:16].norm()),
+                         writer=float(sum(x.square().sum() for x in g[1:] if x is not None).sqrt()))
+        e,s = p3.js.parts(samples,pred,z)
+        (e/4+(s+f)/.16).backward()
+        torch.nn.utils.clip_grad_norm_(net.parameters(),1.,error_if_nonfinite=True)
+        opt.step()
+    assert all(0<v<float('inf') for v in check.values()),check
+    print('TRAIN gradients',check)
+    return check
+
+
+def gate(val):
+    def diff(section,key):
+        return section['P3'][key]-section['T6'][key]
+    m = diff(val['metrics'],'instant')
+    d,g = [100*diff(val['metrics'],key) for key in ('dice_mean','dice_global_mean')]
+    full = val['full_video']['all']
+    last,instant = [full['P3'][k]['mae']-full['T6'][k]['mae'] for k in ('last_real','instant')]
+    return dict(M=m,last=last,instant=instant,dice_pp=d,global_pp=g,
+                eligible=max(m,last,instant)<=.03 and min(d,g)>=-.05)
+
+
+@torch.no_grad()
+def evaluate(models,data,dest,anchor,split,smoke):
+    if split=='test':
+        assert not smoke and read(dest/'TEST_LOCK.json')['val']==file_hash(dest/'val.json')
+    rows = {k:[] for k in models}
+    for i in range(0,len(data),8):
+        batch = [data[j] for j in range(i,min(i+8,len(data)))]
+        for k,net in models.items():
+            rows[k].extend(p3.js.rows_for(batch,*p3.live.packed(net,batch)))
+        if i%128==0:
+            print(split,i,len(data))
+    out = ref.names(report.summarize(rows,data,anchor,dest,split,True),'P3')
+    if not smoke:
+        old = read(ref.BASE/(split+'.json'))
+        assert out['coverage']==old['coverage']
+        for k in ('instant','dice_mean','dice_global_mean','mae_pp'):
+            assert out['metrics']['T6'][k]==old['metrics']['T6'][k]
+        if split=='val':
+            out['replay'] = ref.replay(dest,rows,data,'P3')
+    write_json(dest/(split+'.json'),out)
+
+
+def run(cfg,smoke):
+    paths = layout(cfg,'P3')
+    dest = ROOT/'result'/(cfg['run']['tag']+'_evaluation')
+    files = ['protocol.json','mirror.json','val.json','metrics.csv']
+    if not smoke:
+        files += ['TEST_LOCK.json','decision.json','test.json','val_ef.csv','val_seg.csv','timing.json']
+    if not verify_done(paths['result']):
+        if smoke:
+            write_json(layout(cfg)['result']/'TRAIN_check.json',probe(parent.experiment(cfg)))
+        report.execute(cfg)
+    assert verify_done(paths['result'])
+    with run_lock(dest):
+        if not verify_done(dest):
+            exp = parent.experiment(cfg)
+            exp.model.cpu()
+            sel = read(paths['result']/'summary.json')
+            best = paths['ckpt']/sel['best_file']
+            assert file_hash(best)==sel['checkpoints'][best.name]['sha256']
+            snap = torch.load(best,map_location='cpu',weights_only=False)
+            path = paths['ckpt']/'P3.pt'
+            if not path.exists():
+                atomic_torch_save(dict(version=p3.VERSION,model=snap['model'],source=p3.SSL,
+                                       config=exp.native_config,eps=exp.model.seg.norm.eps),path)
+            candidate = p3.load(path,'cuda')
+            assert all(torch.equal(v.cpu(),snap['model'][k]) for k,v in candidate.state_dict().items())
+            proof = dict(source=p3.SSL,epoch=sel['selected_epoch'],reference=ref.SOURCE,
+                         best=file_hash(best),bundle=file_hash(path),smoke=smoke)
+            lock_selection(dest/'protocol.json',proof)
+            ref.shutil.copyfile(paths['result']/'metrics.csv',dest/'metrics.csv')
+            manifest = p3.js._load_manifest(cfg['data']['ef_recipe']['data']['manifest'])
+            case = next(c for c in manifest['train'] if c['frames']>=256)
+            x = report.jm.frames(case,0,256)[None].cuda()
+            write_json(dest/'mirror.json',report.jr.mirror(candidate,candidate,x))
+            models = dict(JR=p3.live.load(ref.CKPT/'T6.pt','cuda'),JAlign=candidate)
+            anchor = cfg['stages'][0]['anchor']
+            if not (dest/'val.json').exists():
+                evaluate(models,exp.val,dest,anchor,'val',smoke)
+            if not smoke:
+                write_json(dest/'timing.json',ref.names(report.timing(models,x),'P3'))
+                lock_selection(dest/'decision.json',gate(read(dest/'val.json')))
+                lock_selection(dest/'TEST_LOCK.json',dict(proof,val=file_hash(dest/'val.json')))
+                if not (dest/'test.json').exists():
+                    evaluate(models,parent.heldout(cfg,exp),dest,anchor,'test',False)
+            mark_done(dest,files)
+        if not smoke:
+            ref.recipe.archive(dest,files)
+
+
+if __name__=='__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('action',choices=['plan','smoke','run'])
+    parser.add_argument('--tag',required=True,type=report.safe_name)
+    args = parser.parse_args()
+    cfg = plan(args.tag,args.action=='smoke')
+    if args.action!='plan':
+        run(cfg,args.action=='smoke')
+    else:
+        print(cfg['training'])
