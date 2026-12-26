@@ -209,7 +209,7 @@ def run(args, out, ckpt):
     net = model(args.source, 'cuda', side=args.side, geometry=geometry, detail=args.detail,
                 align_tail=args.align_tail, mono_fit=mono_fit, view_detail=args.view_detail,
                 deep_detail=args.deep_detail, transverse=args.transverse, motion_detail=args.motion_detail,
-                token_detail=args.token_detail, plane_context=args.plane_context)
+                token_detail=args.token_detail, plane_context=args.plane_context, xview=args.xview)
     net.wall = args.wall
     net.balance_backbone = args.balance_backbone
     net.contraction = args.contraction
@@ -321,6 +321,9 @@ def run(args, out, ckpt):
                         contrast='TRAIN only: add 0.25/20 * smoothL1(half difference of direct EF predictions '
                                  'vs half difference of calibrated A^2/L contraction proxies from TRAIN masks, '
                                  'beta=2); unchanged patient EF targets and inference.')
+    if args.xview:
+        protocol.update(arm=protocol['arm']+'_XView',xview=True,
+                        condition='4CH terminal S -> rank 32 residual after 2CH block 6 once; independent state reset')
     if (out/'protocol.json').exists() and read(out/'protocol.json') != protocol:
         raise ValueError('Existing run differs; use a new tag')
     write_json(out/'protocol.json', protocol)
@@ -362,6 +365,7 @@ def main():
     p.add_argument('--transverse', action='store_true', help='Use A/L change in the paired EF readout')
     p.add_argument('--contraction', action='store_true', help='Supervise each training view on its own change in LV width')
     p.add_argument('--view-contrast', action='store_true', help='Explain paired EF differences using TRAIN silhouettes')
+    p.add_argument('--xview', action='store_true', help='Condition first 2CH clip on final 4CH state')
     p.add_argument('--centered-views', action='store_true', help='Train direct view contributions with a fixed patient mean')
     p.add_argument('--balance-backbone', action='store_true', help='Damp only direct EF gradients to the encoder')
     p.add_argument('--detail', action='store_true', help='Refine segmentation on aligned 224-pixel images')
@@ -379,6 +383,8 @@ def main():
     p.add_argument('--wall', action='store_true', help='Balance training errors on LV and LV+MYO boundaries')
     p.add_argument('--smoke', action='store_true', help='Development subset; never read TEST images or labels')
     args = p.parse_args()
+    if args.xview and not (args.view_contrast and args.biplane and args.align_tail and args.side==112):
+        p.error('XView expects paired native V protocol')
     if not re.fullmatch('[a-zA-Z0-9_-]+', args.tag):
         p.error('Invalid tag')
     if not 0 <= args.seed < 2**32:

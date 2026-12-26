@@ -229,7 +229,7 @@ def adapt_grid(net, side):
 
 def model(source, device, side=112, geometry=None, detail=False, align_tail=False, mono_fit=None,
           view_detail=False, deep_detail=False, transverse=False, motion_detail=False, token_detail=False,
-          plane_context=False):
+          plane_context=False, xview=False):
     if plane_context and not (detail and deep_detail and view_detail):
         raise ValueError('Plane conditioning requires deep view refinement')
     if token_detail and not (detail and deep_detail):
@@ -258,6 +258,9 @@ def model(source, device, side=112, geometry=None, detail=False, align_tail=Fals
         net.detail = ContourDetail(view_detail=view_detail, deep=deep_detail, motion=motion_detail,
                                    token_dim=net.seg.encoder_to_decoder.in_features if token_detail else None,
                                    plane_context=plane_context)
+    if xview:
+        from .camus_transfer_xview import condition
+        net.backbone.xview = condition()
     return net.to(device)
 
 
@@ -267,7 +270,7 @@ def from_protocol(source, device, protocol):
                  mono_fit=protocol.get('mono_fit'), view_detail=protocol.get('view_detail',False),
                  deep_detail=protocol.get('deep_detail',False), transverse=protocol.get('transverse',False),
                  motion_detail=protocol.get('motion_detail',False), token_detail=protocol.get('token_detail',False),
-                 plane_context=protocol.get('plane_context',False))
+                 plane_context=protocol.get('plane_context',False),xview=protocol.get('xview',False))
 
 
 def paired_shape(net, logits):
@@ -306,7 +309,7 @@ def aligned_clip(x, lengths, t):
     return x[view, positions], padding
 
 
-def forward(net, x, lengths, *, return_planes=False):
+def forward(net, x, lengths, *, return_planes=False, terminals=None, context=None):
     """Longest first. Retired rows are never passed to the next recurrent step."""
     if sorted(lengths, reverse=True) != lengths or len(x) != len(lengths) or min(lengths) < 2:
         raise ValueError('Bad CAMUS batch')
@@ -319,13 +322,19 @@ def forward(net, x, lengths, *, return_planes=False):
         if getattr(net, 'align_tail', False):
             clip, offset = aligned_clip(x[:k], ll[:k], t)
         video = clip[:, :, None].expand(-1, -1, 3, -1, -1)
-        out = net.backbone.stream_clip(video, state[:k] if state is not None else None)
+        if t==0 and context is not None:
+            from .camus_transfer_xview import first
+            out = first(net.backbone, video, context)
+        else:
+            out = net.backbone.stream_clip(video, state[:k] if state is not None else None)
         state = out['final_state']
         z = out['features']
         if not t:
             start = z[:, 0]
         keep = sum(n > t+16 for n in lengths)
         if keep < k:
+            if terminals is not None:
+                terminals.append(state[keep:k])
             rows = torch.arange(keep, k, device=x.device)
             index = ll[keep:k]-t-1
             if offset is not None:
@@ -357,7 +366,10 @@ def forward(net, x, lengths, *, return_planes=False):
 
 def predict(net, x, lengths, ids, images=None):
     """One stream pass for both tasks, including singleton and paired replay."""
-    if images is not None and hasattr(net.detail, 'lateral'):
+    if hasattr(getattr(net,'backbone',None),'xview'):
+        from .camus_transfer_xview import paired
+        pred, coarse, tokens = paired(net,x,lengths,ids,forward)
+    elif images is not None and hasattr(net.detail, 'lateral'):
         pred, coarse, tokens = forward(net, x, lengths, return_planes=True)
     else:
         pred, coarse = forward(net, x, lengths)

@@ -160,8 +160,13 @@ def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_
     if data.detail != hasattr(net, 'detail'):
         raise ValueError('Mismatch between the model and the frame cache')
     outputs = torch.empty(n, 2, 4, side, side, device=data.labels.device)
+    order = data.by_length
+    if hasattr(getattr(net,'backbone',None),'xview'):
+        if n%2 or micro%2:
+            raise ValueError('XView needs both views for every patient')
+        order = list(range(n))
     for i in range(0, n, micro):
-        ids, x, lengths, _, _, *extra = data.batch(data.by_length[i:i+micro])
+        ids, x, lengths, _, _, *extra = data.batch(order[i:i+micro])
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=x.is_cuda):
             ef, _, logits = predict(net, x, lengths, ids, extra[0] if data.detail else None)
         estimates[ids] = ef
