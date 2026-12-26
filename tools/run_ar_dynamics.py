@@ -20,7 +20,7 @@ ROOT = recipe.ROOT.with_name('outputs_ar_dynamics')
 COMMON = recipe.COMMON + ['motion.json']
 FORMAL = recipe.FORMAL + ['motion.json']
 ARMS = {'directed': 'BDyn', 'trajectory': 'BCycle', 'contrast': 'CContrast', 'lag': 'B7',
-        'anatomy': 'C5', 'assoc': 'BAssoc'}
+        'anatomy': 'C5', 'assoc': 'BAssoc', 'regional':'R2'}
 
 
 def plan(tag, smoke, mode):
@@ -40,7 +40,11 @@ def plan(tag, smoke, mode):
     p['code'].extend(file_hash(f) for f in (__file__, ref.__file__, recipe.__file__, recipe.live.__file__,
         motion.__file__, forward_temporal_mae.__file__, final_temporal_mae.__file__, ar_joint.__file__,
         ar_dynamics.__file__, recipe.report.jr.__file__))
-    if mode == 'assoc':
+    if mode == 'regional':
+        from models import regional_motion, local_association
+        p['code'].extend(file_hash(f) for f in (regional_motion.__file__,local_association.__file__,joint_stream.__file__))
+        p['matched'] = 'T6 + 4 regional sufficient statistics at L6, ridge .1; no additional labels'
+    elif mode == 'assoc':
         from models import local_association
         p['code'].extend(file_hash(f) for f in (local_association.__file__, joint_stream.__file__))
         p['matched'] = ('T6 with 6x8x8 centered local association. Block 6 reads the previous '
@@ -92,10 +96,16 @@ def mechanism(net, cfg, smoke):
 
     multi = net.backbone.task_contrast is not None
     reader = net.backbone.task_contrast if multi else net.backbone.feature_fusion
-    assoc = net.backbone.dynamics=='assoc'
+    regional = net.backbone.dynamics=='regional'
+    assoc = net.backbone.dynamics in ('assoc','regional')
     updates = []
     if assoc:
         reader = net.backbone.motion_writer
+    if regional:
+        diagnostic = []
+        def capture(h,axis):
+            diagnostic.append(torch.stack((h.mean((1,2,3)),axis.var(1,unbiased=False).mean(1)),1).cpu())
+        reader.diagnostics = capture
     ef_data = cfg['data']['ef_recipe']['data']
     train = [c for c in recipe.jf._load_manifest(ef_data['manifest'])['train']
              if c['frames'] >= 128][:(4 if smoke else 32)]
@@ -133,6 +143,8 @@ def mechanism(net, cfg, smoke):
                     updates.append(diff.square().mean(1).sqrt())
     finally:
         reader.observe = None
+        if regional:
+            reader.diagnostics = None
     stats = torch.cat(counts)
     if multi:
         mean = stats.mean(0)
@@ -148,7 +160,15 @@ def mechanism(net, cfg, smoke):
             or torch.any(stats.mean(0) <= 0)):
         raise ValueError('Motion contribution missing or invalid')
     if assoc:
+        details = {}
+        if regional:
+            values = torch.cat(diagnostic)
+            if not torch.isfinite(values).all():
+                raise ValueError('Invalid R2 read statistics')
+            details = dict(leverage=float(values[:,0].mean()),coordinate_variance=float(values[:,1].mean()),
+                           ratio=float(stats[:,2].mean()/stats[:,1].mean()),extra_bytes=1536)
         return dict(split='train', cases=len(train),history_reads=len(stats),
+                    **details,
                     extra_parameters=sum(t.numel() for t in reader.parameters()),extra_state=384,
                     update_rms=float(torch.cat(updates).mean()),
                     rms=dict(zip(('field','global','local','token_variation'),stats.mean(0).tolist())))

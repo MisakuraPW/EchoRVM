@@ -163,7 +163,7 @@ class Joint(nn.Module):
             if read_states is not None and i:
                 incoming, mask = read_states[i-1]
                 read = torch.where(mask,incoming.to(previous),previous)
-            if getattr(model,'dynamics',None)=='assoc':
+            if getattr(model,'dynamics',None) in ('assoc','regional'):
                 if read_states is not None:
                     raise ValueError('BAssoc requires the natural stream')
                 out = model.stream_clip(clip,previous)

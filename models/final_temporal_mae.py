@@ -240,7 +240,7 @@ class FinalTemporalMAE(TemporalMAE):
             mask = (masks[:, i] if masks is not None else
                     self.reconstruction_mask(b, video.device, i, order,
                                              asymmetric=frames == 4*self.local_frames)) if reconstruct else None
-            assoc = getattr(self,'dynamics',None)=='assoc'
+            assoc = getattr(self,'dynamics',None) in ('assoc','regional')
             if assoc:
                 if reconstruct or mask is not None:
                     raise ValueError('BAssoc is a downstream-only adapter')
