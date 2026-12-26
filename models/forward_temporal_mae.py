@@ -81,6 +81,10 @@ class ForwardTemporalMAE(FinalTemporalMAE):
     def __init__(self, **config):
         super().__init__(**config)
         self.forward_variant = config['forward_variant']
+        self.paired_stem = bool(config.get('paired_stem',False))
+        if self.paired_stem and (self.forward_variant!='mid_read' or len(self.blocks)!=12 or
+                self.token_grid!=(8,14,14) or config.get('read_after_block',6)!=6):
+            raise ValueError('U5 requires A-R400 geometry')
         self.read_after_block = int(config.get('read_after_block', 6))
         if self.forward_variant not in {'mid_read', 'content_write', 'mid_temporal_write'}:
             raise ValueError('Unknown fixed-length recurrence variant')

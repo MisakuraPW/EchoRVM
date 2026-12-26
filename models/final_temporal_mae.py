@@ -241,7 +241,13 @@ class FinalTemporalMAE(TemporalMAE):
                     self.reconstruction_mask(b, video.device, i, order,
                                              asymmetric=frames == 4*self.local_frames)) if reconstruct else None
             assoc = getattr(self,'dynamics',None) in ('assoc','regional','weighted')
-            if assoc:
+            paired = getattr(self,'paired_stem',False)
+            if paired:
+                from . import paired_stem
+                paths = paired_stem.encode(self,clip,mask,previous)
+                encoded = raw = paths.mean(1)
+                pooled = self.write_summary(encoded,mask,valid,previous)
+            elif assoc:
                 if reconstruct or mask is not None:
                     raise ValueError('BAssoc is a downstream-only adapter')
                 complete = valid if association_valid is None else valid & association_valid.repeat_interleave(gh*gw,1)
@@ -251,7 +257,7 @@ class FinalTemporalMAE(TemporalMAE):
                 encoded, raw = self.encode_current(clip, mask, previous)
                 pooled = self.write_summary(raw if self.memory_write_source == 'local' else encoded, mask, valid, previous)
             if reconstruct and (i + 1) * self.local_frames > frames - suffix:
-                pred = self._decode(encoded, mask, previous)
+                pred = paired_stem.decode(self,paths,mask,previous) if paired else self._decode(encoded, mask, previous)
                 target = tubelet_patchify(self._normalize_input(clip), self.tubelet_size, self.patch_size)
                 if self.norm_pix_loss:
                     target = (target - target.mean(-1, keepdim=True)) / (target.var(-1, keepdim=True, unbiased=False) + 1e-6).sqrt()
@@ -268,6 +274,16 @@ class FinalTemporalMAE(TemporalMAE):
             else:
                 states.append(pooled.mean(1))
             if not reconstruct:
+                if paired:
+                    planes = paired_stem.frames(paths)*fv[:,:,None,None]
+                    features.append(planes)
+                    if return_local:
+                        frame_base.append(planes)
+                        frame_final.append(planes)
+                        local_base.append(planes)
+                        local_final.append(planes)
+                        local.append(planes)
+                    continue
                 native = encoded.reshape(b, gt, gh * gw, -1) * tv[:, :, None, None]
                 reader = getattr(self, 'task_contrast', None)
                 if getattr(self, 'anatomy', None) is not None:

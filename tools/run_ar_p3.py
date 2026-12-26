@@ -139,6 +139,7 @@ def detail_mirror(net,x):
 def run(cfg,smoke):
     arm = cfg['stages'][0]['id']
     paths = layout(cfg,arm)
+    source_hash = cfg['stages'][0].get('continuation_sha',p3.SSL)
     dest = Path(cfg['run']['root'])/'result'/(cfg['run']['tag']+'_evaluation')
     files = ['protocol.json','mirror.json','val.json','metrics.csv']
     if not smoke:
@@ -158,12 +159,12 @@ def run(cfg,smoke):
             snap = torch.load(best,map_location='cpu',weights_only=False)
             path = paths['ckpt']/(arm+'.pt')
             if not path.exists():
-                version = dict(P3=p3.VERSION,U3=p3.DETAIL_VERSION,R4=p3.TWIN_VERSION)[arm]
-                atomic_torch_save(dict(version=version,model=snap['model'],source=p3.SSL,
+                version = dict(P3=p3.VERSION,U3=p3.DETAIL_VERSION,R4=p3.TWIN_VERSION,U5=p3.PAIR_VERSION)[arm]
+                atomic_torch_save(dict(version=version,model=snap['model'],source=source_hash,parent=p3.SSL,
                                        config=exp.native_config,eps=exp.model.seg.norm.eps),path)
             candidate = p3.load(path,'cuda')
             assert all(torch.equal(v.cpu(),snap['model'][k]) for k,v in candidate.state_dict().items())
-            proof = dict(source=p3.SSL,epoch=sel['selected_epoch'],reference=ref.SOURCE,
+            proof = dict(source=source_hash,epoch=sel['selected_epoch'],reference=ref.SOURCE,
                          best=file_hash(best),bundle=file_hash(path),smoke=smoke)
             lock_selection(dest/'protocol.json',proof)
             ref.shutil.copyfile(paths['result']/'metrics.csv',dest/'metrics.csv')
@@ -177,7 +178,7 @@ def run(cfg,smoke):
                          separation=float((state[:,0]-state[:,1]).square().mean().sqrt()),
                          write_std=float(logits.sigmoid().std(1,unbiased=False).mean())))
                 candidate.backbone.observe = record
-            mirror = detail_mirror(candidate,x) if arm=='U3' else report.jr.mirror(candidate,candidate,x)
+            mirror = detail_mirror(candidate,x) if arm in ('U3','U5') else report.jr.mirror(candidate,candidate,x)
             if arm=='R4':
                 candidate.backbone.observe = None
                 mirror['train_first_256_clip_reads'] = trace[::2]

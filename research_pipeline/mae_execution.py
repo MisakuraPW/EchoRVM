@@ -14,7 +14,13 @@ def supported(model):
 
 
 def local_objective(model, clip, mask, indices, state, *, return_encoded=False):
-    encoded, raw = model.encode_current(clip, mask, state, visible_indices=indices)
+    paired = getattr(model,'paired_stem',False)
+    if paired:
+        from models import paired_stem
+        paths = paired_stem.encode(model,clip,mask,state,indices)
+        encoded = raw = paths.mean(1)
+    else:
+        encoded, raw = model.encode_current(clip, mask, state, visible_indices=indices)
     writing = raw if model.memory_write_source == 'local' else encoded
     if getattr(model, 'dynamics', None):
         pooled = model.write_summary(writing, mask, torch.ones_like(mask), state)
@@ -27,7 +33,8 @@ def local_objective(model, clip, mask, indices, state, *, return_encoded=False):
         pooled = writing.mean(1, keepdim=True)
     else:
         pooled = model.write_summary(writing, mask, torch.ones_like(mask), state)
-    pred = model._decode(encoded, mask, state, visible_indices=indices)
+    pred = (paired_stem.decode(model,paths,mask,state,indices) if paired else
+            model._decode(encoded, mask, state, visible_indices=indices))
     target = tubelet_patchify(model._normalize_input(clip), model.tubelet_size, model.patch_size)
     if model.norm_pix_loss:
         target = (target-target.mean(-1, keepdim=True))/(target.var(-1, keepdim=True, unbiased=False)+1e-6).sqrt()

@@ -66,13 +66,14 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
     pred = [[] for _ in samples]
     maps, fields, corrections = {}, {}, {}
     detail = getattr(net,'pair_detail',None)
+    stride = 1 if getattr(net.backbone,'paired_stem',False) else 2
     if detail is not None and (frame_refiner is not None or coverage is not None):
         raise ValueError('Use Live for dense pair-detail inference')
     for start in range(0,lengths[0],16):
         k = sum(n>start for n in lengths)
         live = order[:k]
         x = torch.stack([samples[i]['video'][start:start+16] for i in live]).to(device,non_blocking=True)
-        needed = [(r,i,j,(t-start)//2) for r,i in enumerate(live)
+        needed = [(r,i,j,(t-start)//stride) for r,i in enumerate(live)
                   for j,t in enumerate(samples[i]['targets']) if start<=t<start+16]
 
         opts = {}
@@ -122,7 +123,7 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
                 # Predict all slots independently of labels; retain only real scoring positions.
                 margins = frame_refiner.dense(x,decoded)
             for r,i,j,a in needed:
-                original = decoded[r*8+a]
+                original = decoded[r*(16//stride)+a]
                 if frame_refiner is None:
                     maps[i,j] = original.clone()
                 else:

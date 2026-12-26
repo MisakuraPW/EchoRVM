@@ -93,6 +93,11 @@ class Live:
         self.state = out['final_state']
         self.steps += 1
         logits = self.model.seg(out['features'].flatten(0,1),14)
+        if getattr(self.model.backbone,'paired_stem',False):
+            if extra is not None or not self.reader.head.individual_frames:
+                raise ValueError('Expected U5 per-frame exit')
+            m = self.model.refiner(x[:,:,0].flatten(0,1),logits[:,1]-logits[:,0])[0]
+            return m.reshape(len(x),16,112,112)>0,out['frame_outputs'].mean(2)
         if hasattr(self.model,'pair_detail'):
             if extra is not None or not self.reader.head.individual_frames:
                 raise ValueError('Pair detail requires a dedicated 16-row stream')

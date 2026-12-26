@@ -8,6 +8,7 @@ from .artifacts import digest, file_hash
 SSL = 'b2a06c2f7f8f61b58089053906aebecb4525c1f71309969c2fe3ce85cacfcecb'
 VERSION = 'P3.fullmass.rawmargin.v1'
 TWIN_VERSION = 'R4.fullmass.twin.v1'
+PAIR_VERSION = 'U5.fullmass.paired_stem.v1'
 DETAIL_VERSION = 'U3.fullmass.signed.v1'
 
 
@@ -74,7 +75,11 @@ class Once(ar_t6.jo.StartStream):
 
 
 def build(cfg,stage,source,device):
-    if stage['id'] not in ('P3','U3','R4') or file_hash(source)!=SSL:
+    parent = file_hash(source)
+    if stage['id']=='U5':
+        if parent!=stage['continuation_sha'] or stage['parent']!=SSL:
+            raise ValueError('Unexpected U5 pretraining source')
+    elif stage['id'] not in ('P3','U3','R4') or parent!=SSL:
         raise ValueError('Only A-R epoch 400 accepted')
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
     data = cfg['data']
@@ -89,6 +94,10 @@ def build(cfg,stage,source,device):
     if stage['id']=='R4':
         from models.twin_state import Twin
         net.backbone = Twin(net.backbone)
+    if stage['id']=='U5':
+        if not getattr(net.backbone,'paired_stem',False) or not a.native_config['paired_stem']:
+            raise ValueError('Paired encoder missing at FT')
+        net.ef.individual_frames = True
     net.requires_grad_(True)
     net.ef.history_type.requires_grad_(False)
     net.ef.full_mass = True
@@ -104,7 +113,7 @@ def build(cfg,stage,source,device):
         assert (len(train),sum(y is not None for y in train.labels),sum(len(r[1]) for r in train.records),
                 val.stats()['seg'],val.stats()['ef128'])==(7465,7427,14920,1288,1131)
     meta = dict(anchor=stage['anchor'],data_files={**a.metadata['data_files'],**b.metadata['data_files']},
-                train_hash=digest(train.records),val_hash=digest(val.records),initialization=SSL,
+                train_hash=digest(train.records),val_hash=digest(val.records),initialization=parent,
                 ef_init=a.metadata['head_transfer'],seg_init=b.metadata['head_transfer'],
                 ssl_data_exposure=a.metadata['ssl_data_exposure'],checkpointing=True,
                 loss='0.5*(EF/4+(raw+final)/.16); T6 origins; 8 EF clips; later masks retained')
@@ -117,7 +126,10 @@ def build(cfg,stage,source,device):
 
 def load(path,device):
     obj = torch.load(path,map_location='cpu',weights_only=True)
-    if obj['version'] not in (VERSION,DETAIL_VERSION,TWIN_VERSION) or obj['source']!=SSL:
+    if obj['version']==PAIR_VERSION:
+        if not obj['config']['paired_stem'] or obj['parent']!=SSL or len(obj['source'])!=64:
+            raise ValueError('Invalid U5 deployment provenance')
+    elif obj['version'] not in (VERSION,DETAIL_VERSION,TWIN_VERSION) or obj['source']!=SSL:
         raise ValueError('Not P3')
     backbone = live.ForwardTemporalMAE(**obj['config'])
     live.prune(backbone)
@@ -131,6 +143,8 @@ def load(path,device):
     model = js.Joint(backbone,live.TemporalEFReadout(384),head)
     model.ef.full_mass = True
     model.refiner = Refiner()
+    if obj['version']==PAIR_VERSION:
+        model.ef.individual_frames = True
     if obj['version']==DETAIL_VERSION:
         attach(model)
     if obj['version']==TWIN_VERSION:
