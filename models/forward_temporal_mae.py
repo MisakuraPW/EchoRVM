@@ -136,7 +136,10 @@ class ForwardTemporalMAE(FinalTemporalMAE):
         from .recurrent_delta import make_dynamics
         if self.forward_variant != 'mid_read' or self.trend_slot or self.dynamics or self.task_contrast is not None:
             raise ValueError('Dynamics requires a clean single global A-R')
-        if mode == 'regional':
+        if mode == 'weighted':
+            from .regional_write import make
+            self.motion_writer = make(self.embed_dim, next(self.parameters()).device)
+        elif mode == 'regional':
             from .regional_motion import make
             self.motion_writer = make(self.embed_dim, next(self.parameters()).device)
         elif mode == 'assoc':

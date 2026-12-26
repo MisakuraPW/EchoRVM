@@ -14,7 +14,7 @@ def extra(model):
 
 
 def motion_parameters(backbone):
-    if getattr(backbone, 'dynamics', None) in ('assoc','regional'):
+    if getattr(backbone, 'dynamics', None) in ('assoc','regional','weighted'):
         return list(backbone.motion_writer.parameters())
     if getattr(backbone, 'task_contrast', None) is not None:
         return [p for p in backbone.task_contrast.parameters() if p.requires_grad]
@@ -36,6 +36,15 @@ class MotionTraining(ar_t6.ShiftStream):
         if len(active) != len(expected) or set(active) != expected or any(not g['params'] for g in groups):
             raise ValueError('Incomplete or overlapping motion optimizer')
         return groups
+
+    def loss(self, samples):
+        if self.model.backbone.dynamics!='weighted':
+            return super().loss(samples)
+        writer = self.model.backbone.motion_writer
+        with writer.capture() as rows:
+            main = super().loss(samples)
+        scores,_ = writer.scores(rows)
+        return main + .05*scores[:,0].mean()
 
     def before_epoch(self, epoch, cfg, selection, beat):
         audit = super().before_epoch(epoch, cfg, selection, beat)

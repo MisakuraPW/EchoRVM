@@ -66,7 +66,7 @@ def make(dim,device):
 
 def tail_options(model, remaining, device):
     """Ignore incomplete tubelets in M, without masking real odd-tail segmentation."""
-    if getattr(model,'dynamics',None) not in ('assoc','regional') or min(remaining)>=16:
+    if getattr(model,'dynamics',None) not in ('assoc','regional','weighted') or min(remaining)>=16:
         return {}
     ends = torch.arange(2,17,2,device=device)
     return dict(association_valid=ends[None,:]<=torch.tensor(remaining,device=device)[:,None])

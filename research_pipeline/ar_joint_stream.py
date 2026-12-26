@@ -76,7 +76,7 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
                   for j,t in enumerate(samples[i]['targets']) if start<=t<start+16]
 
         opts = {}
-        if getattr(net.backbone,'dynamics',None) in ('assoc','regional'):
+        if getattr(net.backbone,'dynamics',None) in ('assoc','regional','weighted'):
             from models.local_association import tail_options
             opts = tail_options(net.backbone,[samples[i]['nframes']-start for i in live],device)
 

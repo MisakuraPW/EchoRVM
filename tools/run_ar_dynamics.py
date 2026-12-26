@@ -20,7 +20,7 @@ ROOT = recipe.ROOT.with_name('outputs_ar_dynamics')
 COMMON = recipe.COMMON + ['motion.json']
 FORMAL = recipe.FORMAL + ['motion.json']
 ARMS = {'directed': 'BDyn', 'trajectory': 'BCycle', 'contrast': 'CContrast', 'lag': 'B7',
-        'anatomy': 'C5', 'assoc': 'BAssoc', 'regional':'R2', 'detail':'U3'}
+        'anatomy': 'C5', 'assoc': 'BAssoc', 'regional':'R2', 'detail':'U3', 'weighted':'R3'}
 
 
 def plan(tag, smoke, mode):
@@ -45,10 +45,14 @@ def plan(tag, smoke, mode):
         from research_pipeline import ar_p3, ar_jc
         p['code'].extend(file_hash(m.__file__) for m in (pair_detail,ar_p3,ar_jc,joint_stream))
         p['matched'] = 'T6 with signed native-pair corrections to EF descriptors and foreground logits'
-    elif mode == 'regional':
+    elif mode in ('regional','weighted'):
         from models import regional_motion, local_association
         p['code'].extend(file_hash(f) for f in (regional_motion.__file__,local_association.__file__,joint_stream.__file__))
         p['matched'] = 'T6 + 4 regional sufficient statistics at L6, ridge .1; no additional labels'
+        if mode=='weighted':
+            from models import regional_write
+            p['code'].append(file_hash(regional_write.__file__))
+            p['matched'] += '; R3 shared mass-preserving gate, +.05 next-clip relative MSE (gate only)'
     elif mode == 'assoc':
         from models import local_association
         p['code'].extend(file_hash(f) for f in (local_association.__file__, joint_stream.__file__))
@@ -101,8 +105,8 @@ def mechanism(net, cfg, smoke):
 
     multi = net.backbone.task_contrast is not None
     reader = net.backbone.task_contrast if multi else net.backbone.feature_fusion
-    regional = net.backbone.dynamics=='regional'
-    assoc = net.backbone.dynamics in ('assoc','regional')
+    regional = net.backbone.dynamics in ('regional','weighted')
+    assoc = net.backbone.dynamics in ('assoc','regional','weighted')
     updates = []
     if assoc:
         reader = net.backbone.motion_writer
@@ -234,6 +238,27 @@ def check_anatomy(exp):
                 **dict(zip(('ef_grad','seg_grad','mean_q','coord_std','seg_rms','ef_rms'),checks.tolist())))
 
 
+@torch.no_grad()
+def next_clip(exp,smoke):
+    writer = exp.model.backbone.motion_writer
+    scores,counts = [],[]
+    n = min(32,len(exp.val)) if smoke else len(exp.val)
+    for start in range(0,n,8):
+        samples = [exp.val[j] for j in range(start,min(start+8,n))]
+        with writer.capture() as rows:
+            joint_stream.forward(exp.model,samples)
+        x,c = writer.scores(rows)
+        scores.append(x.cpu())
+        counts.append(c.cpu())
+    c = torch.cat(counts)
+    a = torch.cat(scores)[c>0].mean(0)
+    if not torch.isfinite(a).all() or a[2]<=0 or a[3]<=0:
+        raise ValueError('Invalid write activity')
+    return dict(split='val',stage='JO2',patients=n,eligible=int((c>0).sum()),boundaries=int(c.sum()),
+                weighted=float(a[1]),uniform=float(a[2]),relative_drop=float(1-a[1]/a[2]),
+                weight_rms_deviation=float(a[3]))
+
+
 def run(cfg, p, dest, ckpt):
     lock_selection(dest/'protocol.json', p)
     common, formal = COMMON, FORMAL
@@ -252,6 +277,8 @@ def run(cfg, p, dest, ckpt):
     trace = (check_anatomy(exp) if p['mode']=='anatomy' else mechanism(exp.model, cfg, p['smoke']))
     if p['mode'] == 'trajectory':
         trace['axis_after'] = fit_cr_cycle.check(exp, p['smoke'], cal)
+    if p['mode']=='weighted':
+        trace['local_prediction'] = next_clip(exp,p['smoke'])
     write_json(dest/'motion.json', trace)
     print('TRAIN motion', trace, flush=True)
     ref.finish(cfg, p, exp, initial, origin, dest, ckpt, arm=p['arm'], base='JO2',
