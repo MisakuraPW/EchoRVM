@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch
 
 from research_pipeline import ar_bridge, ar_ec, mae_execution
-from research_pipeline import ar_rellag, ar_seam
+from research_pipeline import ar_rellag, ar_seam, ar_a01
 from utils.checkpoint import atomic_torch_save
 from research_pipeline.artifacts import digest, file_hash, mark_done, run_lock, verify_done, write_json
 from research_pipeline.config import safe_name, stage_config, validate
@@ -22,6 +22,7 @@ from tools.run_patch8_stage_a import lock_selection, read
 ROOT = ec.FS / 'outputs_ar_bridge'
 ARM = 'EBridge'
 OBJECTIVES = {
+    'A01': 'Pixel and quarter-sampled segmentation-consistent teacher future delta prediction.',
     'ESeam': 'Pixel plus local directional L9 change across adjacent eight-frame halves.',
     'ERelLag': 'Pixel plus student prediction of local block-9 teacher distances at 16/32 frames.',
     'EBridge': 'Pixel plus spatial and temporal alignment at the output.',
@@ -57,9 +58,21 @@ def calibrate(cfg):
     samples = panel(exp)
     lag = stage['id']=='ERelLag'
     seam = stage['id']=='ESeam'
+    future = stage['id']=='A01'
     stats = {}
     with torch.autocast('cuda', dtype=torch.bfloat16):
-        if seam:
+        if future:
+            pixel,res = ar_a01.components(m,exp.teacher,samples,exp.seed+400*1000003,400,panel=True)
+            y = res[-1]
+            rms = float(y.square().mean().sqrt())
+            if not 1e-6<rms<100 or y.var(0).mean()<=1e-9:
+                raise ValueError('Collapsed TRAIN future target')
+            stats = dict(rms=rms,target_mean=y.mean(0).tolist(),teacher_block=9,
+                         paths=[list(p) for p in ar_a01.PATHS],sampling='(record+epoch)%4==0; weight x4')
+            space,diag = ar_a01.errors(res,rms,stats['target_mean'])
+            stats.update({k:float(v) for k,v in diag.items()})
+            motion = space.new_zeros(())
+        elif seam:
             pixel, observer = exp.observe(samples)
             stats = ar_seam.calibration(exp.teacher,observer,samples)
             space = observer.loss(stats['rms'])
@@ -91,14 +104,14 @@ def calibrate(cfg):
         squares = {id(p): g.float().square().sum() for p, g in zip(params, grads) if g is not None}
         return torch.stack([sum(squares[id(p)] for p in layer.parameters() if id(p) in squares).sqrt()
                             for layer in (m.memory, m.feature_fusion, m.blocks[6])])
-    base, auxiliary = norms(pixel), norms((1 if lag or seam else .5) * (space + motion))
+    base, auxiliary = norms(pixel), norms((1 if lag or seam or future else .5) * (space + motion))
     if not all(torch.isfinite(x).all() and x.min() > 0 for x in (base, auxiliary)):
         raise ValueError('No gradient into a recurrent or shared layer')
     # Aim for 20% on the shared block, with <=50% on either recurrent path.
     ratio = base / auxiliary
     weight = min(.25, .2 * float(ratio[2]), .5 * float(ratio[:2].min()))
     reference = None
-    if stage['id'] != ARM and not lag and not seam and not cfg['smoke']:
+    if stage['id'] != ARM and not lag and not seam and not future and not cfg['smoke']:
         reference = matched_calibration(samples, exp.teacher)
         weight = reference['weight']
         if not 0 < weight <= .25 or (weight / ratio).max() > 1:
@@ -109,7 +122,10 @@ def calibrate(cfg):
                 gradient_order=['write', 'read', 'block7'], base_grad=base.tolist(),
                 aux_grad=auxiliary.tolist(), scaled_ratio=(weight / ratio).tolist(),
                 panel=digest([(int(s['record_index']), s['frame_indices'].tolist()) for s in samples]))
-    if seam:
+    if future:
+        info.update(stats,initial_future=info.pop('initial_spatial'))
+        info.pop('initial_temporal')
+    elif seam:
         info.update(stats,initial_seam=info.pop('initial_spatial'))
         info.pop('initial_temporal')
     elif lag:
@@ -145,7 +161,7 @@ def run(tag, cfg, dest):
         arm=arm, spatial_block=spatial_block,
         reference=file_hash(ref / 'probes/DONE.json'),
         code=[file_hash(f) for f in (__file__, ar_bridge.__file__, mae_execution.__file__, probes.__file__,
-                                    ar_rellag.__file__,ar_seam.__file__)],
+                                    ar_rellag.__file__,ar_seam.__file__,ar_a01.__file__)],
         selection='Last TRAIN-only continuation epoch after all-split unlabeled parent; '
                   'VAL-locked EF and segmentation probes. Must pass both E0 and AR400.',
         objective=OBJECTIVES[arm] + ' Frozen nested-view teacher, no additional inference weights.'))
@@ -163,7 +179,7 @@ def run(tag, cfg, dest):
             or any('teacher' in key for key in payload['model'])
             or read(root / arm / 'frozen_integrity.json')['teacher_signature'] != cfg['model']['bridge']['teacher_signature']):
         raise ValueError('Unexpected model export or teacher drift')
-    if arm in ('ERelLag','ESeam'):
+    if arm in ('ERelLag','ESeam','A01'):
         clean = payload['model_state_dict']
         keys = {k for k in payload['model'] if k.startswith('lag_predictor.')}
         if len(keys)!=4 or set(payload['model'])-keys!=set(clean):

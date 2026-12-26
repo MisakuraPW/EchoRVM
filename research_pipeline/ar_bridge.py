@@ -123,7 +123,7 @@ class Bridge(echo.EchoExperiment):
 
 
 def build(cfg, stage, source, device):
-    if stage['id'] not in ('EBridge', 'ELevels', 'ELatent', 'ERelLag', 'ESeam'):
+    if stage['id'] not in ('EBridge', 'ELevels', 'ELatent', 'ERelLag', 'ESeam','A01'):
         raise ValueError('Expected a nested-view SSL arm')
     ref = ar_ec.build(cfg, dict(stage, id='E0'), source, device)
     m = ref.model
@@ -133,12 +133,13 @@ def build(cfg, stage, source, device):
         raise ValueError('Expected original global A-R400')
     from .ar_rellag import RelLag, attach
     from .ar_seam import Seam
-    cls = {'ERelLag':RelLag,'ESeam':Seam}.get(stage['id'],Bridge)
+    from .ar_a01 import Future
+    cls = {'ERelLag':RelLag,'ESeam':Seam,'A01':Future}.get(stage['id'],Bridge)
     exp = cls(m, ref.train, ref.val, 'mae', ref.metadata, True, False)
     exp.native_config, exp.seed, exp.epoch_offset = ref.native_config, ref.seed, ref.epoch_offset
     exp.teacher = deepcopy(m).cpu().eval().requires_grad_(False)
-    if cls in (RelLag,Seam):
-        attach(m,seam=cls is Seam)
+    if issubclass(cls,RelLag):
+        attach(m,seam=cls in (Seam,Future))
     exp.calibration = cfg['model']['bridge']
     if ((stage['id'] == 'ELevels') != bool(exp.calibration.get('spatial_block'))
             or (stage['id'] == 'ELatent') != bool(exp.calibration.get('latent_only'))):
@@ -147,7 +148,9 @@ def build(cfg, stage, source, device):
         raise ValueError('Invalid teacher or loss weight')
     exp.pretraining_protocol = dict(ref.pretraining_protocol, bridge=exp.calibration)
     exp.metadata.update(continuation=exp.pretraining_protocol, loss=stage['id'] + ': nested spatial and temporal alignment')
-    if cls is RelLag:
+    if cls is Future:
+        exp.metadata['loss'] = 'A01: pixel + future delta MSE from two segmentations, consistency .25'
+    elif cls is RelLag:
         exp.metadata['loss'] = 'ERelLag: pixel + fixed-lag teacher distance MSE'
     elif cls is Seam:
         exp.metadata['loss'] = 'ESeam: pixel + antisymmetric cross-boundary local change MSE'
