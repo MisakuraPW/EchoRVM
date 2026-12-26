@@ -36,6 +36,8 @@ class Refiner(nn.Module):
 
 def objective(model,x,m,y):
     pred,u = model(x,m)
+    if hasattr(model,'loss'):
+        return model.loss(pred,u,y)
     loss = F.binary_cross_entropy_with_logits(pred,y.float(),reduction='none')
     return ((u*loss).sum((1,2))/u.sum((1,2)).clamp_min(1)).mean()
 
