@@ -42,6 +42,20 @@ class DetailTest(unittest.TestCase):
         (d[:,1::2].sum()+dense[::2].mean()).backward()
         self.assertGreater(float(branch.patch.weight.grad.norm()),0)
 
+    def test_decoder_refit(self):
+        from research_pipeline.ar_jd import decode_cached
+        torch.nn.init.normal_(self.branch.mask.weight,std=.1)
+        _,h = self.branch(self.inputs,self.z,self.base,[16,13])
+        dec = Segment()
+        for t in (0,1,12):
+            u = self.z[:,t//2]
+            hidden = h[:,t//2]
+            sign = 1 if t%2 else -1
+            cached = torch.cat((u,sign*self.branch.mask(hidden)),-1)
+            logits = decode_cached(dec,cached)
+            torch.testing.assert_close(logits[:,1],dec(u,14)[:,1]+sign*self.branch.adjustment(hidden))
+            torch.testing.assert_close(logits[:,0],dec(u,14)[:,0])
+
     def test_nonzero_fifo(self):
         head = ar_jm.TemporalEFReadout(384).eval()
         head.individual_frames = True
@@ -82,6 +96,10 @@ class DetailTest(unittest.TestCase):
             rows.append(dict(video=torch.cat([x,x[-1:].expand((-n)%16,-1,-1,-1)]),
                              targets=[3,n-1],nframes=n,pad=(-n)%16,ef=50 if n>=64 else None))
         sparse,z = ar_p3.js.forward(net,rows,ef_reader=ar_p3.FullMass(),recompute=True)
+        with torch.no_grad():
+            dense,dense_logits = ar_p3.js.forward(net,rows,dense=True,ef_reader=ar_p3.FullMass())
+            torch.testing.assert_close(dense_logits,z)
+            torch.testing.assert_close(dense,sparse)
         deployed,y = ar_jm.packed(net,rows)
         for a,b in zip(sparse,deployed):
             torch.testing.assert_close(a,b,rtol=0,atol=1e-4)

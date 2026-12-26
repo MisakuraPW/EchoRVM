@@ -112,7 +112,10 @@ def encode(net,x):
     for clip in x.split(16,1):
         out = net.backbone.stream_clip(clip,state)
         state = out['final_state']
-        clips.append(out['frame_outputs'].mean(2))
+        desc = out['frame_outputs'].mean(2)
+        if hasattr(net,'pair_detail'):
+            desc,_ = net.pair_detail(clip,out['features'],desc,[16]*len(clip))
+        clips.append(desc)
     return torch.stack(clips,1)
 
 

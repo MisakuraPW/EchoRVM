@@ -66,7 +66,7 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
     pred = [[] for _ in samples]
     maps, fields, corrections = {}, {}, {}
     detail = getattr(net,'pair_detail',None)
-    if detail is not None and (dense or coverage is not None):
+    if detail is not None and (frame_refiner is not None or coverage is not None):
         raise ValueError('Use Live for dense pair-detail inference')
     for start in range(0,lengths[0],16):
         k = sum(n>start for n in lengths)

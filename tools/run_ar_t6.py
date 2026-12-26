@@ -87,7 +87,8 @@ def collect(net, datasets, cases, cap, name, *, device='cuda', workers=2):
     """Share clean EF prefixes with segmentation and reuse the two targets across JOD/JF."""
     train = name=='TRAIN'
     n, v = len(datasets[0]), len(datasets)
-    tokens = torch.empty(n,v,2,196,384)
+    detail = getattr(net, 'pair_detail', None)
+    tokens = torch.empty(n,v,2,196,448 if detail is not None else 384)
     masks = torch.empty(n,v,2,112,112,dtype=torch.uint8)
     gray = torch.empty(n,v,2,112,112)
     lengths = [min(c['frames'],cap)//16 for c in cases]
@@ -132,7 +133,12 @@ def collect(net, datasets, cases, cap, name, *, device='cuda', workers=2):
                     opts = tail_options(net.backbone,[batch[i]['nframes']-t for i in active],device)
                 result = net.backbone.stream_clip(x,None if state is None else state[:len(active)],**opts)
                 state = result['final_state']
-                pooled = result['frame_outputs'].mean(2).cpu() if j==0 and cases else None
+                if detail is not None:
+                    d,h = detail(x,result['features'],result['frame_outputs'].mean(2),
+                                 [batch[i]['nframes']-t for i in active])
+                    pooled = d.cpu() if j==0 and cases else None
+                else:
+                    pooled = result['frame_outputs'].mean(2).cpu() if j==0 and cases else None
                 for b,i in enumerate(active):
                     sample = batch[i]
                     ix = where.get(sample['patient'])
@@ -143,7 +149,11 @@ def collect(net, datasets, cases, cap, name, *, device='cuda', workers=2):
                         hits[ix] += 1
                     for a,f in enumerate(sample['targets']):
                         if t<=f<t+16:
-                            tokens[offset+i,j,a].copy_(result['features'][b,(f-t)//2])
+                            u = result['features'][b,(f-t)//2]
+                            if detail is not None:
+                                delta = detail.mask(h[b,(f-t)//2])
+                                u = torch.cat((u,delta if f%2 else -delta),-1)
+                            tokens[offset+i,j,a].copy_(u)
                             assigned += 1
             if assigned!=len(batch)*2:
                 raise ValueError('Missing real targets')
@@ -185,7 +195,7 @@ def coarse(net, cache, gray):
     tokens, masks = cache
     margins = torch.empty_like(gray)
     for x,y in zip(tokens.flatten(0,2).split(64),margins.flatten(0,2).split(64),strict=True):
-        z = net.seg(x.cuda(),14)
+        z = jd.decode_cached(net.seg,x.cuda())
         y.copy_(z[:,1]-z[:,0])
     if not torch.isfinite(margins).all():
         raise ValueError('Invalid JF margins')
@@ -275,7 +285,8 @@ def assemble(exp, ckpt, fitted, *, arm='T6', base='JO2'):
     eps, = {m.eps for m in net.seg.modules() if isinstance(m,torch.nn.LayerNorm)}
     package = ckpt/(arm+'.pt')
     if not package.exists():
-        atomic_torch_save(dict(version=live.FULL_MASS_VERSION,config=json.loads(json.dumps(exp.native_config)),
+        version = live.DETAIL_VERSION if hasattr(net,'pair_detail') else live.FULL_MASS_VERSION
+        atomic_torch_save(dict(version=version,config=json.loads(json.dumps(exp.native_config)),
                                seg_eps=eps,model=net.state_dict(),sources=fitted),package)
     new = live.load(package, 'cuda')
     if not new.ef.full_mass or je.signature(new)!=je.signature(net):

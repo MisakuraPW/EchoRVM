@@ -4,6 +4,8 @@ from models.lag_readout import LagReadout
 
 
 def extra(model):
+    if hasattr(model, 'pair_detail'):
+        return list(model.pair_detail.parameters())
     if getattr(model.backbone, 'anatomy', None) is not None:
         return list(model.backbone.anatomy.parameters())
     if isinstance(model.ef, LagReadout):
@@ -44,7 +46,11 @@ class MotionTraining(ar_t6.ShiftStream):
 def build(cfg, stage, source, device):
     base = ar_t6.build(cfg, stage, source, device)
     mode = stage['dynamics']
-    if mode == 'anatomy':
+    if mode == 'detail':
+        from .ar_p3 import attach
+        attach(base.model)
+        base.model.to(device)
+    elif mode == 'anatomy':
         from models.anatomy_reader import attach
         attach(base.model.backbone)
     elif mode == 'lag':
@@ -62,7 +68,7 @@ def build(cfg, stage, source, device):
     option = dict(task_contrast=True) if mode == 'contrast' else dict(dynamics=mode)
     if mode == 'anatomy':
         option = dict(anatomy=True)
-    exp.native_config = dict(base.native_config, **({} if mode == 'lag' else option))
-    exp.metadata['motion'] = dict(mode=mode, read_after_block=12 if mode in ('contrast','lag','anatomy') else 6, new_lr=1e-4,
+    exp.native_config = dict(base.native_config, **({} if mode in ('lag','detail') else option))
+    exp.metadata['motion'] = dict(mode=mode, read_after_block=12 if mode in ('contrast','lag','anatomy','detail') else 6, new_lr=1e-4,
         extra_parameters=sum(p.numel() for p in extra(exp.model)))
     return exp

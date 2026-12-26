@@ -20,7 +20,7 @@ ROOT = recipe.ROOT.with_name('outputs_ar_dynamics')
 COMMON = recipe.COMMON + ['motion.json']
 FORMAL = recipe.FORMAL + ['motion.json']
 ARMS = {'directed': 'BDyn', 'trajectory': 'BCycle', 'contrast': 'CContrast', 'lag': 'B7',
-        'anatomy': 'C5', 'assoc': 'BAssoc', 'regional':'R2'}
+        'anatomy': 'C5', 'assoc': 'BAssoc', 'regional':'R2', 'detail':'U3'}
 
 
 def plan(tag, smoke, mode):
@@ -40,7 +40,12 @@ def plan(tag, smoke, mode):
     p['code'].extend(file_hash(f) for f in (__file__, ref.__file__, recipe.__file__, recipe.live.__file__,
         motion.__file__, forward_temporal_mae.__file__, final_temporal_mae.__file__, ar_joint.__file__,
         ar_dynamics.__file__, recipe.report.jr.__file__))
-    if mode == 'regional':
+    if mode == 'detail':
+        from models import pair_detail
+        from research_pipeline import ar_p3, ar_jc
+        p['code'].extend(file_hash(m.__file__) for m in (pair_detail,ar_p3,ar_jc,joint_stream))
+        p['matched'] = 'T6 with signed native-pair corrections to EF descriptors and foreground logits'
+    elif mode == 'regional':
         from models import regional_motion, local_association
         p['code'].extend(file_hash(f) for f in (regional_motion.__file__,local_association.__file__,joint_stream.__file__))
         p['matched'] = 'T6 + 4 regional sufficient statistics at L6, ridge .1; no additional labels'
@@ -109,6 +114,21 @@ def mechanism(net, cfg, smoke):
     ef_data = cfg['data']['ef_recipe']['data']
     train = [c for c in recipe.jf._load_manifest(ef_data['manifest'])['train']
              if c['frames'] >= 128][:(4 if smoke else 32)]
+    if hasattr(net,'pair_detail'):
+        for j in range(0,len(train),4):
+            x = torch.stack([recipe.jm.frames(c,0,128) for c in train[j:j+4]]).cuda()
+            state = None
+            for clip in x.split(16,1):
+                out = net.backbone.stream_clip(clip,state)
+                state = out['final_state']
+                base = out['frame_outputs'].mean(2)
+                desc,h = net.pair_detail(clip,out['features'],base,[16]*len(clip))
+                counts.append(torch.stack([(desc-base).square().mean(),net.pair_detail.mask(h).square().mean()]))
+        rms = torch.stack(counts).mean(0).sqrt()
+        if not torch.isfinite(rms).all() or not (rms>0).all():
+            raise ValueError('Inactive pair detail')
+        return dict(split='train',cases=len(train),stage='JO2',ef_delta_rms=float(rms[0]),
+                    mask_delta_rms=float(rms[1]),extra_fifo_bytes=6144)
     if isinstance(net.ef, lag_readout.LagReadout):
         for j in range(0, len(train), 4):
             x = torch.stack([recipe.jm.frames(c, 0, 128) for c in train[j:j+4]]).cuda()

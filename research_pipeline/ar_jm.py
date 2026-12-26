@@ -12,6 +12,7 @@ from .ar_jf import Refiner
 
 VERSION = 'JM.JOD-JE-JF.projected.v1'
 FULL_MASS_VERSION = 'JR.JOD-JA-JF.projected.v1'
+DETAIL_VERSION = 'U3.T6.JOD-JA-JF.individual.v1'
 REVISION_VERSION = 'JRev.JR.projected.v1'
 
 
@@ -24,7 +25,7 @@ def prune(backbone):
 
 def load(path,device='cpu'):
     saved = torch.load(path,map_location='cpu',weights_only=True)
-    if saved['version'] not in (VERSION,FULL_MASS_VERSION,REVISION_VERSION):
+    if saved['version'] not in (VERSION,FULL_MASS_VERSION,REVISION_VERSION,DETAIL_VERSION):
         raise ValueError('Unknown stream bundle')
     backbone = ForwardTemporalMAE(**saved['config'])
     prune(backbone)
@@ -36,6 +37,9 @@ def load(path,device='cpu'):
     del seg.pos_embed
     seg.pos_embed = nn.Parameter(pos)
     net = Joint(backbone,TemporalEFReadout(384),seg)
+    if saved['version']==DETAIL_VERSION:
+        from .ar_p3 import attach
+        attach(net)
     net.refiner = Refiner()
     if 'ef.lag.weight' in saved['model']:
         from models.lag_readout import LagReadout

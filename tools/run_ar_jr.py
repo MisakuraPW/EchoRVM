@@ -72,8 +72,14 @@ def mirror(model,base,x):
         m,y = stream.push(chunk)
         out = base.backbone.stream_clip(chunk,state)
         state = out['final_state']
-        a = reader.push(out['frame_outputs'].mean(2))
-        masks = base.refiner.dense(chunk,base.seg(out['features'].flatten(0,1),14))>0
+        desc = out['frame_outputs'].mean(2)
+        logits = base.seg(out['features'].flatten(0,1),14)
+        if hasattr(base,'pair_detail'):
+            desc,h = base.pair_detail(chunk,out['features'],desc,[16]*len(chunk))
+            masks = base.pair_detail.dense(chunk,h,logits,base.refiner)>0
+        else:
+            masks = base.refiner.dense(chunk,logits)>0
+        a = reader.push(desc)
         if not torch.equal(m[0],masks) or (y is None)!=(a is None):
             raise ValueError('Wrong mask or reporting time')
         if y is not None:

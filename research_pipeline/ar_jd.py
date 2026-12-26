@@ -78,7 +78,10 @@ class TokenReader(torch.nn.Module):
 
 def signature(net):
     h = hashlib.sha256()
-    for prefix, part in [('shared', net.backbone), ('ef', net.ef)]:
+    modules = [('shared', net.backbone), ('ef', net.ef)]
+    if hasattr(net, 'pair_detail'):
+        modules.append(('detail', net.pair_detail))
+    for prefix, part in modules:
         for k, v in part.state_dict().items():
             h.update((prefix+k).encode())
             h.update(v.detach().cpu().contiguous().numpy().tobytes())
@@ -98,6 +101,15 @@ def fetch(cache, indices, device):
     return [a[i, j].flatten(0, 1).to(device) for a in cache]
 
 
+def decode_cached(dec, tokens):
+    # U3 appends the signed 8x8 foreground correction to each frozen patch.
+    if tokens.shape[-1] != 448:
+        return dec(tokens, 14)
+    z = dec(tokens[..., :384], 14)
+    delta = tokens[..., 384:].reshape(-1,14,14,8,8).transpose(2,3).reshape(-1,112,112)
+    return torch.stack((z[:,0], z[:,1]+delta), 1)
+
+
 def update(dec, opt, cache, ix, micro, *, objective=dice_loss):
     dec.train()
     opt.zero_grad(set_to_none=True)
@@ -105,7 +117,7 @@ def update(dec, opt, cache, ix, micro, *, objective=dice_loss):
     total = torch.zeros((), device=device)
     for sub in ix.split(micro):
         tokens, mask = fetch(cache, sub, device)
-        loss = objective(dec(tokens, 14), mask)*(len(sub)/len(ix))
+        loss = objective(decode_cached(dec, tokens), mask)*(len(sub)/len(ix))
         loss.backward()
         total += loss.detach()
     grad = torch.nn.utils.clip_grad_norm_(dec.parameters(), 1., error_if_nonfinite=True)
@@ -119,7 +131,7 @@ def validate(dec, cache):
     values = []
     for x, y in zip(cache[0].split(32), cache[1].split(32)):
         device = next(dec.parameters()).device
-        pred = dec(x.flatten(0, 2).to(device), 14).argmax(1).bool()
+        pred = decode_cached(dec, x.flatten(0, 2).to(device)).argmax(1).bool()
         label = y.flatten(0, 2).to(device).bool()
         tp = (pred & label).sum((1, 2))
         den = pred.sum((1, 2))+label.sum((1, 2))
