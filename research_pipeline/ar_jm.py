@@ -56,7 +56,7 @@ def expected_live_bytes(model):
     slots = 2 if getattr(model.backbone, 'dynamics', None) else 1
     length = 16 if getattr(model.ef,'individual_frames',False) else 8
     history = 100 if getattr(model.ef,'qef',False) else 65
-    return 4 * (3 * length * 64 + history + slots * 384)
+    return 4 * (3 * length * 64 + history + slots * 384 + (196*16 if hasattr(model.ef,'field') else 0))
 
 
 class Live:
@@ -74,9 +74,11 @@ class Live:
         self.state = None
         self.closed = False
         self.steps = 0
+        self.anchor = None
 
     def storage(self):
-        return self.reader.storage(self.state) if self.state is not None else 0
+        extra = self.anchor.untyped_storage().nbytes() if self.anchor is not None else 0
+        return self.reader.storage(self.state)+extra if self.state is not None else 0
 
     @torch.no_grad()
     def encode(self,x,extra=None,*,remaining=None):
@@ -108,6 +110,9 @@ class Live:
             m = module.dense(x,h,logits,self.model.refiner)
             return m.reshape(len(x),16,112,112)>0,desc
         masks = self.model.refiner.dense(x,logits).reshape(len(x),16,112,112)>0
+        if hasattr(self.model.ef,'field'):
+            desc,self.anchor,_ = self.model.ef.field(out['features'],self.anchor)
+            return masks,desc
         if extra is not None:
             masks = torch.stack([masks,extra.dense(x,logits).reshape_as(masks)>0],2)
         return masks,out['frame_outputs'][:,::2].mean(2)
@@ -146,6 +151,8 @@ def packed(model,samples,extra=None,*,alt_head=None):
         live = [i for i in order if len(samples[i]['video'])>start]
         if stream.state is not None:
             stream.state = stream.state[:len(live)]
+            if stream.anchor is not None:
+                stream.anchor = stream.anchor[:len(live)]
         x = torch.stack([samples[i]['video'][start:start+16] for i in live]).to(device)
         masks,desc = stream.encode(x,extra,remaining=[samples[i]['nframes']-start for i in live])
         # Only complete arrivals enter the EF FIFO; nothing relies on clinical labels.

@@ -31,6 +31,8 @@ def merge(one,two):
 
 
 def positions(head):
+    if hasattr(head,'field') and not head.training:
+        return flat_sinusoid(64,64).to(head.project.content.weight)
     if head.training or hasattr(head,'relation') or head.project.weight.shape!=(64,384):
         raise ValueError('Only frozen, independent per-row C0 scores are supported')
     return flat_sinusoid(64,64).to(head.project.weight)
@@ -86,7 +88,7 @@ class Stream:
     @torch.no_grad()
     def push(self,desc):
         individual = self.mode=='projected' and getattr(self.head,'individual_frames',False)
-        if desc.ndim!=3 or desc.shape[1:]!=(16 if self.mode=='raw' or individual else 8,384):
+        if desc.ndim!=3 or desc.shape[1:]!=(16 if self.mode=='raw' or individual else 8,getattr(self.head,'desc_dim',384)):
             raise ValueError('Expected one real L16 with repeat or native descriptors')
         if self.mode=='folded':
             out = self.fold(self.head.project(desc))

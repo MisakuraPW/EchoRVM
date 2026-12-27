@@ -53,7 +53,7 @@ class Union(NaturalVideos):
                     seg=sum(bool(r[1]) for r in self.records))
 
 
-def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_reader=None,max_clips=8,state_observer=None,coverage=None,ranks=None):
+def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_reader=None,max_clips=8,state_observer=None,coverage=None,ranks=None,motion=None):
     """Pack by length. Retirement only drops completed cines at the end of the active batch."""
     if frame_refiner is not None and not dense:
         raise ValueError('Frame correction must process every arrival')
@@ -66,6 +66,8 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
     pred = [[] for _ in samples]
     maps, fields, corrections = {}, {}, {}
     detail = getattr(net,'pair_detail',None)
+    field = getattr(net.ef,'field',None)
+    anchor = None
     stride = 1 if getattr(net.backbone,'paired_stem',False) else 2
     if detail is not None and (frame_refiner is not None or coverage is not None):
         raise ValueError('Use Live for dense pair-detail inference')
@@ -84,7 +86,7 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
             opts = tail_options(net.backbone,[samples[i]['nframes']-start for i in live],device)
 
         remaining = [samples[i]['nframes']-start for i in live] if detail is not None else None
-        def step(x,prev,needed=needed,opts=opts,remaining=remaining):
+        def step(x,prev,reference,needed=needed,opts=opts,remaining=remaining):
             out = net.backbone.stream_clip(x,prev,**opts)
             z = out['features']
             planes = z.flatten(0,1) if dense else (
@@ -94,21 +96,32 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
                 q = torch.stack([out['rank_logits'][r,a] for r,_,_,a in needed])
             if coverage is not None and needed:
                 q = torch.stack([out['occupancy'][r,a] for r,_,_,a in needed])
+            if field is not None:
+                native,reference,keys = field(z,reference)
+                if needed:
+                    q = torch.stack([keys[r,a] for r,_,_,a in needed])
+                return out['final_state'],native.repeat_interleave(2,1),planes,q,reference
             desc = out['frame_outputs'].mean(2)
             if detail is not None:
                 desc,h = detail(x,z,desc,remaining)
                 if needed:
                     q = detail.adjustment(torch.stack([h[r,a] for r,_,_,a in needed]))
-            return out['final_state'],desc,planes,q
+            return out['final_state'],desc,planes,q,None
 
         prev = state[:k] if state is not None else None
+        reference = anchor[:k] if anchor is not None else None
         if recompute and torch.is_grad_enabled():
-            state,desc,planes,q = checkpoint(step,x,prev,use_reentrant=False)
+            state,desc,planes,q,anchor = checkpoint(step,x,prev,reference,use_reentrant=False)
         else:
-            state,desc,planes,q = step(x,prev)
+            state,desc,planes,q,anchor = step(x,prev,reference)
+        if motion is not None and start==0:
+            motion['anchor'] = anchor
         if q is not None:
             for l,(_,i,j,_) in enumerate(needed):
-                if detail is not None:
+                if field is not None:
+                    if motion is not None:
+                        motion[i,j] = q[l]
+                elif detail is not None:
                     corrections[i,j] = q[l] if samples[i]['targets'][j]%2 else -q[l]
                 else:
                     fields[i,j] = q[l]

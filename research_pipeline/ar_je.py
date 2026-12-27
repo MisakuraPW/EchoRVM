@@ -14,7 +14,7 @@ class History(NamedTuple):
 
 
 def scores(head, desc):
-    if desc.shape[1:] != (64,384) or hasattr(head,'relation'):
+    if desc.shape[1:] != (64,getattr(head,'desc_dim',384)) or hasattr(head,'relation'):
         raise ValueError('Expected the original four-slot C0')
     x = head.norm(head.project(desc)+flat_sinusoid(64,64).to(desc))
     return x,head.score(x)

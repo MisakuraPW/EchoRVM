@@ -4,6 +4,7 @@ from torch import nn
 from . import ar_joint_stream as js, ar_jm as live, ar_t6, ar_jf
 from .ar_jalign import FullMass
 from . import ar_qef
+from models import dense_motion
 from .artifacts import digest, file_hash
 
 SSL = 'b2a06c2f7f8f61b58089053906aebecb4525c1f71309969c2fe3ce85cacfcecb'
@@ -53,7 +54,8 @@ class Once(ar_t6.jo.StartStream):
     def loss(self,samples):
         ranks = {} if getattr(self.model.backbone,'dynamics',None)=='twin' else None
         reader = ar_qef.Reader() if getattr(self.model.ef,'qef',False) else FullMass()
-        pred,z = js.forward(self.model,samples,ef_reader=reader,ranks=ranks,
+        motion = {} if hasattr(self.model.ef,'field') else None
+        pred,z = js.forward(self.model,samples,ef_reader=reader,ranks=ranks,motion=motion,
             recompute=self.recompute or sum(len(s['video']) for s in samples)>640)
         e,s = js.parts(samples,pred,z)
         if e is not None and isinstance(reader,ar_qef.Reader):
@@ -69,6 +71,13 @@ class Once(ar_t6.jo.StartStream):
         if ranks:
             from models.twin_state import order_loss
             loss = loss+.05*order_loss(samples,ranks)
+        if motion is not None:
+            transfer = self.model.ef.field.transfer(samples,motion)
+            # Zero contribution for unpaired cases; engine weights micros by patient count.
+            count = sum(len(t)==2 and t[0]//2!=t[1]//2 for t in (s['targets'] for s in samples))
+            aux = loss.new_zeros(()) if transfer is None else transfer*count/len(samples)
+            self.last_metrics['transfer'] = aux.detach()
+            loss = loss+.2*aux
         return loss
 
     def evaluate_batch(self,samples,boundaries=False):
@@ -83,7 +92,7 @@ def build(cfg,stage,source,device):
     if stage['id']=='U5':
         if parent!=stage['continuation_sha'] or stage['parent']!=SSL:
             raise ValueError('Unexpected U5 pretraining source')
-    elif stage['id'] not in ('P3','U3','R4','QEF') or parent!=SSL:
+    elif stage['id'] not in ('P3','U3','R4','QEF','DMove') or parent!=SSL:
         raise ValueError('Only A-R epoch 400 accepted')
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
     data = cfg['data']
@@ -108,6 +117,8 @@ def build(cfg,stage,source,device):
     assert not net.ef.regress[-1].weight.count_nonzero()
     if stage['id']=='QEF':
         ar_qef.install(net.ef)
+    if stage['id']=='DMove':
+        dense_motion.install(net.ef)
     sm = js._load_manifest(seg['data']['coverage_manifest'])
     em = js._load_manifest(ef['data']['manifest'])
     if 'test' in sm or 'test' in em:
@@ -125,6 +136,8 @@ def build(cfg,stage,source,device):
                 loss='0.5*(EF/4+(raw+final)/.16); T6 origins; 8 EF clips; later masks retained')
     if stage['id']=='R4':
         meta['loss'] += '; .05 TRAIN pair rank, two 384 states, rank/contrast LR 3e-5'
+    if stage['id']=='DMove':
+        meta['loss'] += '; .2 bidirectional mask transfer per patient, missing pairs zero; 48+16 EF'
     exp = Once(net.to(device),train,val,'joint',meta,True,False)
     if stage['id']=='QEF':
         exp.qef_scale = stage['calibration']['scale']
@@ -138,7 +151,7 @@ def load(path,device):
     if obj['version']==PAIR_VERSION:
         if not obj['config']['paired_stem'] or obj['parent']!=SSL or len(obj['source'])!=64:
             raise ValueError('Invalid U5 deployment provenance')
-    elif obj['version'] not in (VERSION,DETAIL_VERSION,TWIN_VERSION,ar_qef.VERSION) or obj['source']!=SSL:
+    elif obj['version'] not in (VERSION,DETAIL_VERSION,TWIN_VERSION,ar_qef.VERSION,dense_motion.VERSION) or obj['source']!=SSL:
         raise ValueError('Not P3')
     backbone = live.ForwardTemporalMAE(**obj['config'])
     live.prune(backbone)
@@ -154,6 +167,8 @@ def load(path,device):
     model.refiner = Refiner()
     if obj['version']==ar_qef.VERSION:
         ar_qef.install(model.ef)
+    if obj['version']==dense_motion.VERSION:
+        dense_motion.install(model.ef)
     if obj['version']==PAIR_VERSION:
         model.ef.individual_frames = True
     if obj['version']==DETAIL_VERSION:

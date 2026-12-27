@@ -39,7 +39,8 @@ def probe(exp):
              if exp.train.labels[i] is not None and ts and 128<=n<=224)
     samples = [exp.train[i]]
     twin = getattr(net.backbone,'dynamics',None)=='twin'
-    if twin:
+    moving = hasattr(net.ef,'field')
+    if twin or moving:
         samples = [next(s for s in (exp.train[j] for j,(_,targets,n,_) in enumerate(exp.train.records)
                    if exp.train.labels[j] is not None and targets and 128<=n<=224)
                    if max(s['targets'])>=16 and s['targets'][0]//2!=s['targets'][1]//2)]
@@ -50,7 +51,8 @@ def probe(exp):
         opt.zero_grad(set_to_none=True)
         reader = (p3.ar_qef.Reader if getattr(net.ef,'qef',False) else p3.FullMass)(trace=True)
         ranks = {} if twin else None
-        pred,z = p3.js.forward(net,samples,recompute=True,ef_reader=reader,ranks=ranks)
+        motion = {} if moving else None
+        pred,z = p3.js.forward(net,samples,recompute=True,ef_reader=reader,ranks=ranks,motion=motion)
         f = p3.final_loss(net,samples,z)
         with torch.no_grad():
             actual,_ = p3.live.packed(net,samples)
@@ -71,6 +73,14 @@ def probe(exp):
         if isinstance(reader,p3.ar_qef.Reader):
             e = reader.loss(samples)*exp.qef_scale
         loss = e/4+(s+f)/.16
+        if moving:
+            field = net.ef.field
+            tr = field.transfer(samples,motion)
+            check['transport_grad'] = float(torch.autograd.grad(tr,field.key.weight,retain_graph=True)[0].norm())
+            if step:
+                grads = torch.autograd.grad(pred[0][-1],[motion['anchor'],field.key.weight],retain_graph=True)
+                check.update(anchor=float(grads[0].norm()),key=float(grads[1].norm()))
+            loss = loss+.2*tr
         if twin:
             from models.twin_state import order_loss
             loss = loss+.05*order_loss(samples,ranks)
@@ -99,7 +109,7 @@ def gate(val,arm='P3'):
                 eligible=max(m,last,instant)<=.03 and min(d,g)>=-.05)
 
 
-def qef_gate(dest, result):
+def p3_gate(dest, result, arm):
     import csv
     import statistics
     base = ROOT/'result/ar_p3_20261226_evaluation'
@@ -109,7 +119,7 @@ def qef_gate(dest, result):
         with (root/'val_ef.csv').open(encoding='utf-8-sig') as stream:
             return {(r['case'],int(r['end']),int(r['nframes']),float(r['target']),float(r['T6'])):
                     abs(float(r[arm])-float(r['target'])) for r in csv.DictReader(stream)}
-    a,b = errors(base,'P3'),errors(dest,'QEF')
+    a,b = errors(base,'P3'),errors(dest,arm)
     assert len(a)==9839 and a.keys()==b.keys()
     old = gate(read(base/'val.json'))
     change = {k:result[k]-old[k] for k in ('M','instant','last','dice_pp','global_pp')}
@@ -118,6 +128,15 @@ def qef_gate(dest, result):
     change['eligible'] = (change['M']<=-.05 and max(change['instant'],change['last'])<=.02
                           and max(change['late192'],change['low128'])<=.05
                           and min(change['dice_pp'],change['global_pp'])>=-.05)
+    if arm=='DMove':
+        def dice_route(d):
+            return min(d['dice_pp'],d['global_pp'])>=.05 and max(d['M'],d['instant'],d['last'])<=.03
+        change['eligible'] |= dice_route(change)
+        t6 = errors(dest,'T6')
+        result['late192'] = statistics.mean(b[k]-t6[k] for k in b if k[2]>=192 and 144<=k[1]<=192)
+        result['low128'] = statistics.mean(b[k]-t6[k] for k in b if k[2]>=128 and 80<=k[1]<=128 and k[3]<50)
+        result['eligible'] = dice_route(result) or (result['M']<=-.05 and max(result['instant'],result['last'])<=.02
+            and max(result['late192'],result['low128'])<=.05 and min(result['dice_pp'],result['global_pp'])>=-.05)
     result['vs_P3'] = change
     return result
 
@@ -162,6 +181,27 @@ def detail_mirror(net,x):
     return dict(max_abs_pp=error,reads=len(ys),bytes=online.storage(),real_tail=13)
 
 
+@torch.no_grad()
+def motion_check(net,data):
+    data.set_epoch(0)
+    ids = [i for i,(_,t,n,_) in enumerate(data.records) if len(t)==2 and
+           t[0]//2!=t[1]//2 and data.labels[i] is not None and 64<=n<=192][:4]
+    samples = [data[i] for i in ids]
+    motion,reader,stats = {},p3.FullMass(trace=True),{}
+    pred,_ = p3.js.forward(net,samples,ef_reader=reader,motion=motion)
+    actual,_ = p3.live.packed(net,samples)
+    for a,b in zip(pred,actual):
+        torch.testing.assert_close(a,b[:len(a)],atol=.0001,rtol=0)
+    net.ef.field.transfer(samples,motion,stats)
+    desc = reader.trace[0]
+    z = net.ef.project(desc)
+    stats.update(displacement_rms=float(desc[...,384:].square().mean().sqrt()),
+                 content_rms=float(z[...,:48].square().mean().sqrt()),
+                 motion_rms=float(z[...,48:].square().mean().sqrt()))
+    assert min(stats['content_rms'],stats['motion_rms'])>0
+    return stats
+
+
 def run(cfg,smoke):
     arm = cfg['stages'][0]['id']
     paths = layout(cfg,arm)
@@ -186,7 +226,7 @@ def run(cfg,smoke):
             path = paths['ckpt']/(arm+'.pt')
             if not path.exists():
                 version = dict(P3=p3.VERSION,U3=p3.DETAIL_VERSION,R4=p3.TWIN_VERSION,U5=p3.PAIR_VERSION,
-                               QEF=p3.ar_qef.VERSION)[arm]
+                               QEF=p3.ar_qef.VERSION,DMove=p3.dense_motion.VERSION)[arm]
                 atomic_torch_save(dict(version=version,model=snap['model'],source=source_hash,parent=p3.SSL,
                                        config=exp.native_config,eps=exp.model.seg.norm.eps),path)
             candidate = p3.load(path,'cuda')
@@ -207,7 +247,9 @@ def run(cfg,smoke):
                          separation=float((state[:,0]-state[:,1]).square().mean().sqrt()),
                          write_std=float(logits.sigmoid().std(1,unbiased=False).mean())))
                 candidate.backbone.observe = record
-            mirror = detail_mirror(candidate,x) if arm in ('U3','U5','QEF') else report.jr.mirror(candidate,candidate,x)
+            mirror = detail_mirror(candidate,x) if arm in ('U3','U5','QEF','DMove') else report.jr.mirror(candidate,candidate,x)
+            if arm=='DMove':
+                mirror['train_diagnostics'] = motion_check(candidate,exp.train)
             if arm=='R4':
                 candidate.backbone.observe = None
                 mirror['train_first_256_clip_reads'] = trace[::2]
@@ -219,7 +261,7 @@ def run(cfg,smoke):
             if not smoke:
                 write_json(dest/'timing.json',ref.names(report.timing(models,x),arm))
                 decision = gate(read(dest/'val.json'),arm)
-                lock_selection(dest/'decision.json',qef_gate(dest,decision) if arm=='QEF' else decision)
+                lock_selection(dest/'decision.json',p3_gate(dest,decision,arm) if arm in ('QEF','DMove') else decision)
                 lock_selection(dest/'TEST_LOCK.json',dict(proof,val=file_hash(dest/'val.json')))
                 if not (dest/'test.json').exists():
                     evaluate(models,parent.heldout(cfg,exp),dest,anchor,'test',False,arm)
@@ -232,7 +274,7 @@ if __name__=='__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('action',choices=['plan','smoke','run'])
     parser.add_argument('--tag',required=True,type=report.safe_name)
-    parser.add_argument('--arm',choices=['P3','U3','R4','QEF'],default='P3')
+    parser.add_argument('--arm',choices=['P3','U3','R4','QEF','DMove'],default='P3')
     args = parser.parse_args()
     cfg = plan(args.tag,args.action=='smoke',args.arm)
     if args.action!='plan':
