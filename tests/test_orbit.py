@@ -19,6 +19,8 @@ class OrbitTest(unittest.TestCase):
     def test_target(self):
         x = self.video.clone().requires_grad_()
         y = target(x)
+        with torch.autocast('cpu',dtype=torch.bfloat16):
+            torch.testing.assert_close(target(x),y,rtol=0,atol=0)
         self.assertEqual(y.shape,(1,8,24))
         self.assertFalse(y.requires_grad)
         self.assertLess(y.sum(-1).abs().max(),1e-6)
@@ -67,6 +69,29 @@ class OrbitTest(unittest.TestCase):
             prefix = []
             active_clip_loss(self.net,[dict(batch[1],video=self.video[0,:32])],42,relations=prefix)
             torch.testing.assert_close(prefix[0][1][0],trace[0][1][0],atol=1e-5,rtol=1e-5)
+
+    @torch.no_grad()
+    def test_packed_short_tail(self):
+        from research_pipeline import ar_jm as jm
+        from tests.test_ar_jm import Segment
+        net = jm.Joint(self.net,jm.TemporalEFReadout(384),Segment())
+        net.refiner = jm.Refiner()
+        net.eval()
+        samples = []
+        for n in (17,64,37):
+            x = self.video[0,:n].clone()
+            x = torch.cat([x,x[-1:].expand((-n)%16,-1,-1,-1)])
+            samples.append(dict(video=x,nframes=n,targets=(n-1,)))
+        reads,masks = jm.packed(net,samples)
+        for i,sample in enumerate(samples):
+            live = jm.Live(net)
+            for chunk in sample['video'][:sample['nframes']].split(16):
+                mask,y = live.push(chunk[None]) if len(chunk)==16 else live.flush(chunk[None])
+            if y is not None:
+                torch.testing.assert_close(reads[i],y,rtol=0,atol=.0001)
+            else:
+                self.assertIsNone(reads[i])
+            torch.testing.assert_close(masks[i,1].bool(),mask[0,-1])
 
     @torch.no_grad()
     def test_single_stream(self):

@@ -91,7 +91,7 @@ class Live:
             opts['orbit_context'] = (self.steps,remaining,None)
         if remaining is not None:
             from models.local_association import tail_options
-            opts = tail_options(self.model.backbone,remaining,x.device)
+            opts.update(tail_options(self.model.backbone,remaining,x.device))
             if getattr(self.model.backbone,'dynamics',None)=='twin':
                 opts['remaining'] = remaining
         out = self.model.backbone.stream_clip(x,self.state,**opts)

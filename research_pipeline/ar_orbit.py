@@ -15,7 +15,8 @@ def target(video):
     x = video.detach()[:,:,0].float().reshape(b,t//2,2,112,112).mean(2)
     x = F.avg_pool2d(x,4).flatten(2)
     past,now = x[:,:-8],x[:,-8:]
-    return (now-now.mean(1,True)) @ (past-past.mean(1,True)).transpose(1,2)/784
+    with torch.autocast(video.device.type,enabled=False):
+        return (now-now.mean(1,True)) @ (past-past.mean(1,True)).transpose(1,2)/784
 
 
 def pairs(samples,relations):
