@@ -48,7 +48,7 @@ def probe(exp):
     detail = hasattr(net,'pair_detail')
     for step in range(3 if detail else 2):
         opt.zero_grad(set_to_none=True)
-        reader = p3.FullMass(trace=True)
+        reader = (p3.ar_qef.Reader if getattr(net.ef,'qef',False) else p3.FullMass)(trace=True)
         ranks = {} if twin else None
         pred,z = p3.js.forward(net,samples,recompute=True,ef_reader=reader,ranks=ranks)
         f = p3.final_loss(net,samples,z)
@@ -68,6 +68,8 @@ def probe(exp):
             check['u3_seg'] = float(net.pair_detail.mask.weight.norm().detach())
             check['u3_patch'] = float(torch.autograd.grad(f,net.pair_detail.patch.weight,retain_graph=True)[0].norm())
         e,s = p3.js.parts(samples,pred,z)
+        if isinstance(reader,p3.ar_qef.Reader):
+            e = reader.loss(samples)*exp.qef_scale
         loss = e/4+(s+f)/.16
         if twin:
             from models.twin_state import order_loss
@@ -97,6 +99,29 @@ def gate(val,arm='P3'):
                 eligible=max(m,last,instant)<=.03 and min(d,g)>=-.05)
 
 
+def qef_gate(dest, result):
+    import csv
+    import statistics
+    base = ROOT/'result/ar_p3_20261226_evaluation'
+    assert file_hash(base/'DONE.json')=='9f27148e9756668db74b4f551c453b09d23d289e6c5dd0afaf3f1c848ae9ec4a'
+    assert verify_done(base)
+    def errors(root, arm):
+        with (root/'val_ef.csv').open(encoding='utf-8-sig') as stream:
+            return {(r['case'],int(r['end']),int(r['nframes']),float(r['target']),float(r['T6'])):
+                    abs(float(r[arm])-float(r['target'])) for r in csv.DictReader(stream)}
+    a,b = errors(base,'P3'),errors(dest,'QEF')
+    assert len(a)==9839 and a.keys()==b.keys()
+    old = gate(read(base/'val.json'))
+    change = {k:result[k]-old[k] for k in ('M','instant','last','dice_pp','global_pp')}
+    change['late192'] = statistics.mean(b[k]-a[k] for k in a if k[2]>=192 and 144<=k[1]<=192)
+    change['low128'] = statistics.mean(b[k]-a[k] for k in a if k[2]>=128 and 80<=k[1]<=128 and k[3]<50)
+    change['eligible'] = (change['M']<=-.05 and max(change['instant'],change['last'])<=.02
+                          and max(change['late192'],change['low128'])<=.05
+                          and min(change['dice_pp'],change['global_pp'])>=-.05)
+    result['vs_P3'] = change
+    return result
+
+
 @torch.no_grad()
 def evaluate(models,data,dest,anchor,split,smoke,arm):
     if split=='test':
@@ -123,14 +148,15 @@ def evaluate(models,data,dest,anchor,split,smoke,arm):
 def detail_mirror(net,x):
     online = p3.live.Live(net)
     sample = dict(video=x[0],nframes=x.size(1),ef=0.,targets=(0,1))
-    pred,_ = p3.js.forward(net,[sample],ef_reader=p3.FullMass(),max_clips=x.size(1)//16)
+    reader = p3.ar_qef.Reader() if getattr(net.ef,'qef',False) else p3.FullMass()
+    pred,_ = p3.js.forward(net,[sample],ef_reader=reader,max_clips=x.size(1)//16)
     ys = []
     for clip in x.split(16,1):
         _,y = online.push(clip)
         if y is not None:
             ys.append(y[0])
     error = (torch.stack(ys)-pred[0]).abs().max().item()
-    assert error<=1e-4 and online.storage()==14084
+    assert error<=1e-4 and online.storage()==p3.live.expected_live_bytes(net)
     masks,y = online.flush(x[:,:13])
     assert y is None and masks.size(1)==13
     return dict(max_abs_pp=error,reads=len(ys),bytes=online.storage(),real_tail=13)
@@ -159,13 +185,16 @@ def run(cfg,smoke):
             snap = torch.load(best,map_location='cpu',weights_only=False)
             path = paths['ckpt']/(arm+'.pt')
             if not path.exists():
-                version = dict(P3=p3.VERSION,U3=p3.DETAIL_VERSION,R4=p3.TWIN_VERSION,U5=p3.PAIR_VERSION)[arm]
+                version = dict(P3=p3.VERSION,U3=p3.DETAIL_VERSION,R4=p3.TWIN_VERSION,U5=p3.PAIR_VERSION,
+                               QEF=p3.ar_qef.VERSION)[arm]
                 atomic_torch_save(dict(version=version,model=snap['model'],source=source_hash,parent=p3.SSL,
                                        config=exp.native_config,eps=exp.model.seg.norm.eps),path)
             candidate = p3.load(path,'cuda')
             assert all(torch.equal(v.cpu(),snap['model'][k]) for k,v in candidate.state_dict().items())
             proof = dict(source=source_hash,epoch=sel['selected_epoch'],reference=ref.SOURCE,
                          best=file_hash(best),bundle=file_hash(path),smoke=smoke)
+            if arm=='QEF':
+                proof['calibration'] = cfg['stages'][0]['calibration']
             lock_selection(dest/'protocol.json',proof)
             ref.shutil.copyfile(paths['result']/'metrics.csv',dest/'metrics.csv')
             manifest = p3.js._load_manifest(cfg['data']['ef_recipe']['data']['manifest'])
@@ -178,7 +207,7 @@ def run(cfg,smoke):
                          separation=float((state[:,0]-state[:,1]).square().mean().sqrt()),
                          write_std=float(logits.sigmoid().std(1,unbiased=False).mean())))
                 candidate.backbone.observe = record
-            mirror = detail_mirror(candidate,x) if arm in ('U3','U5') else report.jr.mirror(candidate,candidate,x)
+            mirror = detail_mirror(candidate,x) if arm in ('U3','U5','QEF') else report.jr.mirror(candidate,candidate,x)
             if arm=='R4':
                 candidate.backbone.observe = None
                 mirror['train_first_256_clip_reads'] = trace[::2]
@@ -189,7 +218,8 @@ def run(cfg,smoke):
                 evaluate(models,exp.val,dest,anchor,'val',smoke,arm)
             if not smoke:
                 write_json(dest/'timing.json',ref.names(report.timing(models,x),arm))
-                lock_selection(dest/'decision.json',gate(read(dest/'val.json'),arm))
+                decision = gate(read(dest/'val.json'),arm)
+                lock_selection(dest/'decision.json',qef_gate(dest,decision) if arm=='QEF' else decision)
                 lock_selection(dest/'TEST_LOCK.json',dict(proof,val=file_hash(dest/'val.json')))
                 if not (dest/'test.json').exists():
                     evaluate(models,parent.heldout(cfg,exp),dest,anchor,'test',False,arm)
@@ -202,10 +232,21 @@ if __name__=='__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('action',choices=['plan','smoke','run'])
     parser.add_argument('--tag',required=True,type=report.safe_name)
-    parser.add_argument('--arm',choices=['P3','U3','R4'],default='P3')
+    parser.add_argument('--arm',choices=['P3','U3','R4','QEF'],default='P3')
     args = parser.parse_args()
     cfg = plan(args.tag,args.action=='smoke',args.arm)
     if args.action!='plan':
+        if args.arm=='QEF':
+            path = Path(cfg['run']['root'])/'result'/(args.tag+'_scale.json')
+            if not path.exists():
+                if args.action!='smoke':
+                    raise ValueError('Run QEF TRAIN smoke first')
+                calibration = p3.ar_qef.calibrate(parent.experiment(plan(args.tag,False)))
+                path.parent.mkdir(parents=True,exist_ok=True)
+                lock_selection(path,calibration)
+                torch.cuda.empty_cache()
+            cfg['stages'][0]['calibration'] = read(path)
+            print('TRAIN calibration',read(path))
         run(cfg,args.action=='smoke')
     else:
         print(cfg['training'])

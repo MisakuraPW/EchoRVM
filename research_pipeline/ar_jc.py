@@ -104,6 +104,10 @@ class Stream:
                 native = torch.cat((*self.d,latest),1)
                 z = native if individual else native.repeat_interleave(2,dim=1)
                 self.d.append(latest)
+            if getattr(self.head,'qef',False):
+                from .ar_qef import evidence,median
+                self.h,_,_ = evidence(self.head,z,self.pos,self.h)
+                return median(self.h)
             x = self.head.norm(z+self.pos)
             a = self.head.score(x)
             def pool(n):

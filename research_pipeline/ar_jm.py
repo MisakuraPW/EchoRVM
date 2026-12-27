@@ -55,7 +55,8 @@ def expected_live_bytes(model):
     """Single FP32 stream: three projected clips, retired mean/mass, and state."""
     slots = 2 if getattr(model.backbone, 'dynamics', None) else 1
     length = 16 if getattr(model.ef,'individual_frames',False) else 8
-    return 4 * (3 * length * 64 + 64 + 1 + slots * 384)
+    history = 100 if getattr(model.ef,'qef',False) else 65
+    return 4 * (3 * length * 64 + history + slots * 384)
 
 
 class Live:
@@ -155,7 +156,9 @@ def packed(model,samples,extra=None,*,alt_head=None):
                 if desc_ids is not None and complete!=desc_ids:
                     ix = [desc_ids.index(i) for i in complete]
                     r.d = type(r.d)((v[ix] for v in r.d),maxlen=3)
-                    if r.h is not None:
+                    if isinstance(r.h,torch.Tensor):
+                        r.h = r.h[ix]
+                    elif r.h is not None:
                         r.h = type(r.h)(r.h.mean[ix],r.h.mass[ix])
                 value = r.push(subset)
                 if value is not None:
