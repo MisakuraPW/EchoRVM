@@ -53,7 +53,7 @@ class Union(NaturalVideos):
                     seg=sum(bool(r[1]) for r in self.records))
 
 
-def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_reader=None,max_clips=8,state_observer=None,coverage=None,ranks=None,motion=None):
+def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_reader=None,max_clips=8,state_observer=None,coverage=None,ranks=None,motion=None,polarity=None):
     """Pack by length. Retirement only drops completed cines at the end of the active batch."""
     if frame_refiner is not None and not dense:
         raise ValueError('Frame correction must process every arrival')
@@ -147,6 +147,8 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
         elif needed:
             for l,(_,i,j,_) in enumerate(needed):
                 maps[i,j] = planes[l]
+                if polarity is not None:
+                    polarity[i,j] = planes[l].mean(0)
         if len(fifo)==4:
             # A partial final clip has a valid segmentation prefix but is not a real EF read.
             valid = [(r,i) for r,i in enumerate(live) if start+16<=samples[i]['nframes']

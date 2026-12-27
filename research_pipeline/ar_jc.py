@@ -110,8 +110,11 @@ class Stream:
                 from .ar_qef import evidence,median
                 self.h,_,_ = evidence(self.head,z,self.pos,self.h)
                 return median(self.h)
-            x = self.head.norm(z+self.pos)
-            a = self.head.score(x)
+            if hasattr(self.head,'balance'):
+                x,a = self.head.balance.moments(self.head,z,self.pos)
+            else:
+                x = self.head.norm(z+self.pos)
+                a = self.head.score(x)
             def pool(n):
                 return Summary((x[:,:n]*a[:,:n].softmax(1)).sum(1),a[:,:n].logsumexp(1))
             recent,history = pool(64),self.history()
@@ -125,6 +128,8 @@ class Stream:
                 self.head.record_mass(self.count,recent,history)
             out = merge(recent,history)
             self.retire(pool(16))
+        if out is not None and hasattr(self.head,'balance'):
+            return self.head.balance.predict(self.head,out.mean)
         if out is not None and hasattr(self.head,'regress_moments'):
             if self.mode!='projected':
                 raise ValueError('JQ requires the projected FIFO')

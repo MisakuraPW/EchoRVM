@@ -48,7 +48,12 @@ def revised_mass(head,z,slot,memory,log_z,count):
 def read(head, desc, history, retain, *, shares=None):
     if not retain:
         return head(desc,0)*100,None
-    x,a = scores(head,desc)
+    if hasattr(head,'balance'):
+        if retain!='all':
+            raise ValueError('CBalance requires full retired mass')
+        x,a = head.balance.moments(head,head.project(desc),flat_sinusoid(64,64).to(desc))
+    else:
+        x,a = scores(head,desc)
     # Apply redundancy only to the current vote, never to the retiring accumulator.
     vote = history
     learned = hasattr(head,'rho_logit')
@@ -73,6 +78,8 @@ def read(head, desc, history, retain, *, shares=None):
     # Prepare the retiring slot for the NEXT read only. No overlapping window is summed twice.
     mean,mass = merge(x[:,:16],a[:,:16],history)
     pending = History(mean,mass,1 if history is None else history.count+1)
+    if hasattr(head,'balance'):
+        return head.balance.predict(head,h),pending
     if hasattr(head,'regress_moments'):
         return head.regress_moments(h,head.project(desc[:,::2])),pending
     return head.regress(h).squeeze(-1)*100,pending

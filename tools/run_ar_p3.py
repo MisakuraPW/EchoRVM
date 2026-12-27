@@ -40,7 +40,8 @@ def probe(exp):
     samples = [exp.train[i]]
     twin = getattr(net.backbone,'dynamics',None)=='twin'
     moving = hasattr(net.ef,'field')
-    if twin or moving:
+    balance = hasattr(net.ef,'balance')
+    if twin or moving or balance:
         samples = [next(s for s in (exp.train[j] for j,(_,targets,n,_) in enumerate(exp.train.records)
                    if exp.train.labels[j] is not None and targets and 128<=n<=224)
                    if max(s['targets'])>=16 and s['targets'][0]//2!=s['targets'][1]//2)]
@@ -52,7 +53,8 @@ def probe(exp):
         reader = (p3.ar_qef.Reader if getattr(net.ef,'qef',False) else p3.FullMass)(trace=True)
         ranks = {} if twin else None
         motion = {} if moving else None
-        pred,z = p3.js.forward(net,samples,recompute=True,ef_reader=reader,ranks=ranks,motion=motion)
+        polarity = {} if balance else None
+        pred,z = p3.js.forward(net,samples,recompute=True,ef_reader=reader,ranks=ranks,motion=motion,polarity=polarity)
         f = p3.final_loss(net,samples,z)
         with torch.no_grad():
             actual,_ = p3.live.packed(net,samples)
@@ -78,6 +80,14 @@ def probe(exp):
         if isinstance(reader,p3.ar_qef.Reader):
             e = reader.loss(samples)*exp.qef_scale
         loss = e/4+(s+f)/.16
+        if balance:
+            b = net.ef.balance
+            aux = p3.phase_balance.training(net.ef,samples,polarity)
+            check['anchor'] = float(torch.autograd.grad(aux,b.polarity.weight,retain_graph=True)[0].norm())
+            if step:
+                g = torch.autograd.grad(pred[0][-1],[b.polarity.weight,b.delta.weight],retain_graph=True)
+                check.update(ef_p=float(g[0].norm()),ef_contrast=float(g[1].norm()))
+            loss = loss+.04*aux
         if moving:
             field = net.ef.field
             tr = field.transfer(samples,motion)
@@ -133,7 +143,7 @@ def p3_gate(dest, result, arm):
     change['eligible'] = (change['M']<=-.05 and max(change['instant'],change['last'])<=.02
                           and max(change['late192'],change['low128'])<=.05
                           and min(change['dice_pp'],change['global_pp'])>=-.05)
-    if arm in ('DMove','AOrbit'):
+    if arm in ('DMove','AOrbit','CBalance'):
         def dice_route(d):
             return min(d['dice_pp'],d['global_pp'])>=.05 and max(d['M'],d['instant'],d['last'])<=.03
         change['eligible'] |= dice_route(change)
@@ -193,10 +203,19 @@ def motion_check(net,data):
            t[0]//2!=t[1]//2 and data.labels[i] is not None and 64<=n<=192][:4]
     samples = [data[i] for i in ids]
     motion,reader,stats = {},p3.FullMass(trace=True),{}
-    pred,_ = p3.js.forward(net,samples,ef_reader=reader,motion=motion)
+    balance = hasattr(net.ef,'balance')
+    pred,_ = p3.js.forward(net,samples,ef_reader=reader,**({'polarity':motion} if balance else {'motion':motion}))
     actual,_ = p3.live.packed(net,samples)
     for a,b in zip(pred,actual):
         torch.testing.assert_close(a,b[:len(a)],atol=.0001,rtol=0)
+    if balance:
+        p3.phase_balance.training(net.ef,samples,motion,stats)
+        head = net.ef
+        x,a = head.balance.moments(head,head.project(reader.trace[0]),p3.live.positions(head))
+        h = (x*a.softmax(1)).sum(1)
+        base,delta = head.balance.terms(head,h)
+        stats.update(support=float(h[:,-1].mean()),contrast_ratio=float(delta.norm()/base.norm().clamp_min(1e-8)))
+        return stats
     net.ef.field.transfer(samples,motion,stats)
     desc = reader.trace[0]
     z = net.ef.project(desc)
@@ -231,7 +250,8 @@ def run(cfg,smoke):
             path = paths['ckpt']/(arm+'.pt')
             if not path.exists():
                 version = dict(P3=p3.VERSION,U3=p3.DETAIL_VERSION,R4=p3.TWIN_VERSION,U5=p3.PAIR_VERSION,
-                               QEF=p3.ar_qef.VERSION,DMove=p3.dense_motion.VERSION,AOrbit=p3.ORBIT_VERSION)[arm]
+                               QEF=p3.ar_qef.VERSION,DMove=p3.dense_motion.VERSION,AOrbit=p3.ORBIT_VERSION,
+                               CBalance=p3.phase_balance.VERSION)[arm]
                 atomic_torch_save(dict(version=version,model=snap['model'],source=source_hash,parent=p3.SSL,
                                        config=exp.native_config,eps=exp.model.seg.norm.eps),path)
             candidate = p3.load(path,'cuda')
@@ -252,8 +272,8 @@ def run(cfg,smoke):
                          separation=float((state[:,0]-state[:,1]).square().mean().sqrt()),
                          write_std=float(logits.sigmoid().std(1,unbiased=False).mean())))
                 candidate.backbone.observe = record
-            mirror = detail_mirror(candidate,x) if arm in ('U3','U5','QEF','DMove','AOrbit') else report.jr.mirror(candidate,candidate,x)
-            if arm=='DMove':
+            mirror = detail_mirror(candidate,x) if arm in ('U3','U5','QEF','DMove','AOrbit','CBalance') else report.jr.mirror(candidate,candidate,x)
+            if arm in ('DMove','CBalance'):
                 mirror['train_diagnostics'] = motion_check(candidate,exp.train)
             if arm=='R4':
                 candidate.backbone.observe = None
@@ -266,7 +286,7 @@ def run(cfg,smoke):
             if not smoke:
                 write_json(dest/'timing.json',ref.names(report.timing(models,x),arm))
                 decision = gate(read(dest/'val.json'),arm)
-                lock_selection(dest/'decision.json',p3_gate(dest,decision,arm) if arm in ('QEF','DMove','AOrbit') else decision)
+                lock_selection(dest/'decision.json',p3_gate(dest,decision,arm) if arm in ('QEF','DMove','AOrbit','CBalance') else decision)
                 lock_selection(dest/'TEST_LOCK.json',dict(proof,val=file_hash(dest/'val.json')))
                 if not (dest/'test.json').exists():
                     evaluate(models,parent.heldout(cfg,exp),dest,anchor,'test',False,arm)
@@ -279,7 +299,7 @@ if __name__=='__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('action',choices=['plan','smoke','run'])
     parser.add_argument('--tag',required=True,type=report.safe_name)
-    parser.add_argument('--arm',choices=['P3','U3','R4','QEF','DMove'],default='P3')
+    parser.add_argument('--arm',choices=['P3','U3','R4','QEF','DMove','CBalance'],default='P3')
     args = parser.parse_args()
     cfg = plan(args.tag,args.action=='smoke',args.arm)
     if args.action!='plan':

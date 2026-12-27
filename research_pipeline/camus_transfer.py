@@ -229,7 +229,7 @@ def adapt_grid(net, side):
 
 def model(source, device, side=112, geometry=None, detail=False, align_tail=False, mono_fit=None,
           view_detail=False, deep_detail=False, transverse=False, motion_detail=False, token_detail=False,
-          plane_context=False, xview=False):
+          plane_context=False, xview=False, cbalance=False):
     if plane_context and not (detail and deep_detail and view_detail):
         raise ValueError('Plane conditioning requires deep view refinement')
     if token_detail and not (detail and deep_detail):
@@ -261,6 +261,9 @@ def model(source, device, side=112, geometry=None, detail=False, align_tail=Fals
     if xview:
         from .camus_transfer_xview import condition
         net.backbone.xview = condition()
+    if cbalance:
+        from models.phase_balance import install
+        install(net.ef)
     return net.to(device)
 
 
@@ -270,7 +273,8 @@ def from_protocol(source, device, protocol):
                  mono_fit=protocol.get('mono_fit'), view_detail=protocol.get('view_detail',False),
                  deep_detail=protocol.get('deep_detail',False), transverse=protocol.get('transverse',False),
                  motion_detail=protocol.get('motion_detail',False), token_detail=protocol.get('token_detail',False),
-                 plane_context=protocol.get('plane_context',False),xview=protocol.get('xview',False))
+                 plane_context=protocol.get('plane_context',False),xview=protocol.get('xview',False),
+                 cbalance=protocol.get('cbalance',False))
 
 
 def paired_shape(net, logits):
@@ -291,6 +295,13 @@ def refine(net, image, coarse, ids, video=None, lengths=None, tokens=None):
 
 
 def read_ef(head, sequence, lengths):
+    if hasattr(head,'balance'):
+        with torch.autocast(sequence.device.type,enabled=False):
+            z = head.project(sequence.float())
+            x,a = head.balance.moments(head,z,flat_sinusoid(64,z.size(1)).to(z))
+            age = lengths[:,None]-torch.arange(z.size(1),device=z.device)
+            weight = a.masked_fill(((age<1)|(age>64))[...,None],-torch.inf).softmax(1)
+            return head.balance.predict(head,(x*weight).sum(1))
     h = head.project(sequence)
     h = head.norm(h + flat_sinusoid(h.shape[-1], h.shape[1]).to(h))
     t = torch.arange(h.shape[1], device=h.device)[None]
@@ -364,13 +375,16 @@ def forward(net, x, lengths, *, return_planes=False, terminals=None, context=Non
     return (pred, coarse, planes) if return_planes else (pred, coarse)
 
 
-def predict(net, x, lengths, ids, images=None):
+def predict(net, x, lengths, ids, images=None, *, polarity=None):
     """One stream pass for both tasks, including singleton and paired replay."""
     if hasattr(getattr(net,'backbone',None),'xview'):
         from .camus_transfer_xview import paired
         pred, coarse, tokens = paired(net,x,lengths,ids,forward)
-    elif images is not None and hasattr(net.detail, 'lateral'):
+    elif polarity is not None or (images is not None and hasattr(net.detail, 'lateral')):
         pred, coarse, tokens = forward(net, x, lengths, return_planes=True)
+        if polarity is not None:
+            from models.phase_balance import endpoints
+            polarity.append(endpoints(net.ef,tokens.mean(1)).reshape(len(ids),2))
     else:
         pred, coarse = forward(net, x, lengths)
         tokens = None
@@ -416,8 +430,10 @@ def seg_loss(z, y, wall=False):
 
 def losses(net, batch, *, direct_targets=None):
     ids, x, lengths, labels, y, *extra = batch
+    polarity = [] if hasattr(getattr(net,'ef',None),'balance') else None
+    options = {} if polarity is None else dict(polarity=polarity)
     with torch.autocast('cuda', dtype=torch.bfloat16, enabled=x.is_cuda):
-        pred, coarse, z = predict(net, x, lengths, ids, extra[0] if extra else None)
+        pred, coarse, z = predict(net, x, lengths, ids, extra[0] if extra else None,**options)
     if direct_targets is not None and not hasattr(net, 'geometry'):
         raise ValueError('View-local targets need a paired EF objective')
     # ids follow the actual length-sorted packing, not the patient draw order.
@@ -439,6 +455,11 @@ def losses(net, batch, *, direct_targets=None):
     if extra:
         seg = .25*seg + .75*seg_loss(z, extra[-1], wall)
     total = seg + ef/20
+    if polarity is not None:
+        from models.phase_balance import anchor
+        area = (y==1).sum((-1,-2)).reshape(len(ids),2)
+        distinct = torch.as_tensor(lengths,device=y.device)>2
+        total = total+.04*anchor(polarity[0],area,distinct).mean()
     if getattr(net, 'contraction', False):
         # Both endpoints are adjacent within a view, even after sorting by cine length.
         total = total + (.15/20)*contraction_loss(z, extra[1] if extra else y)
@@ -484,6 +505,11 @@ def probe(net, data, effective):
                 if not 0 < norm < math.inf:
                     raise RuntimeError(f'Bad {name} gradient')
                 norms[name] = norm
+            if hasattr(net.ef,'balance'):
+                norm = float(net.ef.balance.polarity.weight.grad.norm())
+                if not 0<norm<math.inf:
+                    raise RuntimeError('No polarity gradient')
+                norms['polarity'] = norm
             trial = dict(micro=b, views_s=2*b/elapsed, gib=peak/2**30,
                          safe=headroom>2*2**30, gradients=norms)
         except torch.cuda.OutOfMemoryError:

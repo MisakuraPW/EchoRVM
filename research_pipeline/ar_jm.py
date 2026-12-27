@@ -56,6 +56,8 @@ def expected_live_bytes(model):
     slots = 2 if getattr(model.backbone, 'dynamics', None) else 1
     length = 16 if getattr(model.ef,'individual_frames',False) else 8
     history = 100 if getattr(model.ef,'qef',False) else 65
+    if hasattr(model.ef,'balance'):
+        history = 194
     return 4 * (3 * length * 64 + history + slots * 384 + (196*16 if hasattr(model.ef,'field') else 0))
 
 
