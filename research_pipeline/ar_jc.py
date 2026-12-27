@@ -86,7 +86,9 @@ class Stream:
         return out
 
     @torch.no_grad()
-    def push(self,desc):
+    def push(self,desc,*,state=None):
+        if hasattr(self.head,'rquery') and (state is None or self.mode!='projected' or self.balanced):
+            raise ValueError('RQuery requires current state and projected full mass')
         individual = self.mode=='projected' and getattr(self.head,'individual_frames',False)
         if desc.ndim!=3 or desc.shape[1:]!=(16 if self.mode=='raw' or individual else 8,getattr(self.head,'desc_dim',384)):
             raise ValueError('Expected one real L16 with repeat or native descriptors')
@@ -106,6 +108,9 @@ class Stream:
                 native = torch.cat((*self.d,latest),1)
                 z = native if individual else native.repeat_interleave(2,dim=1)
                 self.d.append(latest)
+            if hasattr(self.head,'rquery'):
+                y,self.h = self.head.rquery.read(self.head,z,self.pos,state,self.h)
+                return y
             if getattr(self.head,'qef',False):
                 from .ar_qef import evidence,median
                 self.h,_,_ = evidence(self.head,z,self.pos,self.h)

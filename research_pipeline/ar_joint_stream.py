@@ -156,8 +156,11 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
             if valid:
                 cache = torch.cat([z[:k] for z in fifo],1)
                 desc = cache[[r for r,_ in valid]]
-                ef = (net.ef(desc,0).float()*100 if ef_reader is None else
-                      ef_reader(net.ef,desc,[i for _,i in valid]))
+                if hasattr(net.ef,'rquery'):
+                    ef = ef_reader(net.ef,desc,[i for _,i in valid],state=state[[r for r,_ in valid]])
+                else:
+                    ef = (net.ef(desc,0).float()*100 if ef_reader is None else
+                          ef_reader(net.ef,desc,[i for _,i in valid]))
                 for l,(_,i) in enumerate(valid):
                     pred[i].append(ef[l])
     logits = None

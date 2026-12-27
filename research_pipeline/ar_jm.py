@@ -58,6 +58,8 @@ def expected_live_bytes(model):
     history = 100 if getattr(model.ef,'qef',False) else 65
     if hasattr(model.ef,'balance'):
         history = 194
+    if hasattr(model.ef,'rquery'):
+        history = 260
     return 4 * (3 * length * 64 + history + slots * 384 + (196*16 if hasattr(model.ef,'field') else 0))
 
 
@@ -124,7 +126,7 @@ class Live:
     @torch.no_grad()
     def push(self,x):
         masks,desc = self.encode(x)
-        return masks,self.reader.push(desc)
+        return masks,self.reader.push(desc,state=self.state)
 
     @torch.no_grad()
     def flush(self,tail):
@@ -171,7 +173,8 @@ def packed(model,samples,extra=None,*,alt_head=None):
                         r.h = r.h[ix]
                     elif r.h is not None:
                         r.h = type(r.h)(r.h.mean[ix],r.h.mass[ix])
-                value = r.push(subset)
+                state = stream.state[[live.index(i) for i in complete]] if hasattr(r.head,'rquery') else None
+                value = r.push(subset,state=state)
                 if value is not None:
                     for i,pred in zip(complete,value,strict=True):
                         results[i].append(pred)

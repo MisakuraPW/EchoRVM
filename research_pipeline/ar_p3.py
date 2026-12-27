@@ -3,7 +3,7 @@ import torch
 from torch import nn
 from . import ar_joint_stream as js, ar_jm as live, ar_t6, ar_jf
 from .ar_jalign import FullMass
-from . import ar_qef
+from . import ar_qef, ar_rquery
 from models import dense_motion,phase_balance
 from .artifacts import digest, file_hash
 
@@ -98,7 +98,7 @@ def build(cfg,stage,source,device):
     if stage['id'] in ('U5','AOrbit'):
         if parent!=stage['continuation_sha'] or stage['parent']!=SSL:
             raise ValueError('Unexpected continuation source')
-    elif stage['id'] not in ('P3','U3','R4','QEF','DMove','CBalance') or parent!=SSL:
+    elif stage['id'] not in ('P3','U3','R4','QEF','DMove','CBalance','RQuery') or parent!=SSL:
         raise ValueError('Only A-R epoch 400 accepted')
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
     data = cfg['data']
@@ -129,6 +129,8 @@ def build(cfg,stage,source,device):
         dense_motion.install(net.ef)
     if stage['id']=='CBalance':
         phase_balance.install(net.ef)
+    if stage['id']=='RQuery':
+        ar_rquery.install(net.ef)
     sm = js._load_manifest(seg['data']['coverage_manifest'])
     em = js._load_manifest(ef['data']['manifest'])
     if 'test' in sm or 'test' in em:
@@ -166,7 +168,7 @@ def load(path,device):
     elif obj['version']==PAIR_VERSION:
         if not obj['config']['paired_stem'] or obj['parent']!=SSL or len(obj['source'])!=64:
             raise ValueError('Invalid U5 deployment provenance')
-    elif obj['version'] not in (VERSION,DETAIL_VERSION,TWIN_VERSION,ar_qef.VERSION,dense_motion.VERSION,phase_balance.VERSION) or obj['source']!=SSL:
+    elif obj['version'] not in (VERSION,DETAIL_VERSION,TWIN_VERSION,ar_qef.VERSION,dense_motion.VERSION,phase_balance.VERSION,ar_rquery.VERSION) or obj['source']!=SSL:
         raise ValueError('Not P3')
     backbone = live.ForwardTemporalMAE(**obj['config'])
     live.prune(backbone)
@@ -186,6 +188,8 @@ def load(path,device):
         dense_motion.install(model.ef)
     if obj['version']==phase_balance.VERSION:
         phase_balance.install(model.ef)
+    if obj['version']==ar_rquery.VERSION:
+        ar_rquery.install(model.ef)
     if obj['version']==PAIR_VERSION:
         model.ef.individual_frames = True
     if obj['version']==DETAIL_VERSION:
