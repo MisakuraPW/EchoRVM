@@ -65,6 +65,11 @@ def probe(exp):
                                     allow_unused=True,retain_graph=True)
             check.update(retired=float(g[0][:,:16].norm()),
                          writer=float(sum(x.square().sum() for x in g[1:] if x is not None).sqrt()))
+            if hasattr(net.backbone,'orbit'):
+                for name,task in [('orbit_ef',pred[0][-1]),('orbit_seg',f)]:
+                    if name=='orbit_seg' and max(samples[0]['targets'])<16:
+                        continue
+                    check[name] = float(torch.autograd.grad(task,net.backbone.orbit.out.weight,retain_graph=True)[0].norm())
         else:
             check['u3_ef'] = float(net.pair_detail.ef.weight.norm().detach())
             check['u3_seg'] = float(net.pair_detail.mask.weight.norm().detach())
@@ -128,7 +133,7 @@ def p3_gate(dest, result, arm):
     change['eligible'] = (change['M']<=-.05 and max(change['instant'],change['last'])<=.02
                           and max(change['late192'],change['low128'])<=.05
                           and min(change['dice_pp'],change['global_pp'])>=-.05)
-    if arm=='DMove':
+    if arm in ('DMove','AOrbit'):
         def dice_route(d):
             return min(d['dice_pp'],d['global_pp'])>=.05 and max(d['M'],d['instant'],d['last'])<=.03
         change['eligible'] |= dice_route(change)
@@ -226,7 +231,7 @@ def run(cfg,smoke):
             path = paths['ckpt']/(arm+'.pt')
             if not path.exists():
                 version = dict(P3=p3.VERSION,U3=p3.DETAIL_VERSION,R4=p3.TWIN_VERSION,U5=p3.PAIR_VERSION,
-                               QEF=p3.ar_qef.VERSION,DMove=p3.dense_motion.VERSION)[arm]
+                               QEF=p3.ar_qef.VERSION,DMove=p3.dense_motion.VERSION,AOrbit=p3.ORBIT_VERSION)[arm]
                 atomic_torch_save(dict(version=version,model=snap['model'],source=source_hash,parent=p3.SSL,
                                        config=exp.native_config,eps=exp.model.seg.norm.eps),path)
             candidate = p3.load(path,'cuda')
@@ -247,7 +252,7 @@ def run(cfg,smoke):
                          separation=float((state[:,0]-state[:,1]).square().mean().sqrt()),
                          write_std=float(logits.sigmoid().std(1,unbiased=False).mean())))
                 candidate.backbone.observe = record
-            mirror = detail_mirror(candidate,x) if arm in ('U3','U5','QEF','DMove') else report.jr.mirror(candidate,candidate,x)
+            mirror = detail_mirror(candidate,x) if arm in ('U3','U5','QEF','DMove','AOrbit') else report.jr.mirror(candidate,candidate,x)
             if arm=='DMove':
                 mirror['train_diagnostics'] = motion_check(candidate,exp.train)
             if arm=='R4':
@@ -261,7 +266,7 @@ def run(cfg,smoke):
             if not smoke:
                 write_json(dest/'timing.json',ref.names(report.timing(models,x),arm))
                 decision = gate(read(dest/'val.json'),arm)
-                lock_selection(dest/'decision.json',p3_gate(dest,decision,arm) if arm in ('QEF','DMove') else decision)
+                lock_selection(dest/'decision.json',p3_gate(dest,decision,arm) if arm in ('QEF','DMove','AOrbit') else decision)
                 lock_selection(dest/'TEST_LOCK.json',dict(proof,val=file_hash(dest/'val.json')))
                 if not (dest/'test.json').exists():
                     evaluate(models,parent.heldout(cfg,exp),dest,anchor,'test',False,arm)

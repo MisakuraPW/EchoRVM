@@ -11,6 +11,7 @@ SSL = 'b2a06c2f7f8f61b58089053906aebecb4525c1f71309969c2fe3ce85cacfcecb'
 VERSION = 'P3.fullmass.rawmargin.v1'
 TWIN_VERSION = 'R4.fullmass.twin.v1'
 PAIR_VERSION = 'U5.fullmass.paired_stem.v1'
+ORBIT_VERSION = 'AOrbit.single_state.v1'
 DETAIL_VERSION = 'U3.fullmass.signed.v1'
 
 
@@ -89,9 +90,9 @@ class Once(ar_t6.jo.StartStream):
 
 def build(cfg,stage,source,device):
     parent = file_hash(source)
-    if stage['id']=='U5':
+    if stage['id'] in ('U5','AOrbit'):
         if parent!=stage['continuation_sha'] or stage['parent']!=SSL:
-            raise ValueError('Unexpected U5 pretraining source')
+            raise ValueError('Unexpected continuation source')
     elif stage['id'] not in ('P3','U3','R4','QEF','DMove') or parent!=SSL:
         raise ValueError('Only A-R epoch 400 accepted')
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
@@ -102,6 +103,8 @@ def build(cfg,stage,source,device):
     net = js.Joint(a.backbone,a.model.head,b.model.head)
     live.prune(net.backbone)
     net.refiner = Refiner()
+    if stage['id']=='AOrbit':
+        assert hasattr(net.backbone,'orbit') and a.native_config['orbit']
     if stage['id']=='U3':
         attach(net)
     if stage['id']=='R4':
@@ -148,7 +151,10 @@ def build(cfg,stage,source,device):
 
 def load(path,device):
     obj = torch.load(path,map_location='cpu',weights_only=True)
-    if obj['version']==PAIR_VERSION:
+    if obj['version']==ORBIT_VERSION:
+        if not obj['config']['orbit'] or obj['parent']!=SSL or len(obj['source'])!=64:
+            raise ValueError('Invalid Orbit deployment provenance')
+    elif obj['version']==PAIR_VERSION:
         if not obj['config']['paired_stem'] or obj['parent']!=SSL or len(obj['source'])!=64:
             raise ValueError('Invalid U5 deployment provenance')
     elif obj['version'] not in (VERSION,DETAIL_VERSION,TWIN_VERSION,ar_qef.VERSION,dense_motion.VERSION) or obj['source']!=SSL:

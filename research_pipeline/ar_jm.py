@@ -87,6 +87,8 @@ class Live:
         if self.state is not None and len(x)!=len(self.state):
             raise ValueError('Batch membership changed; reset first')
         opts = {}
+        if hasattr(self.model.backbone,'orbit'):
+            opts['orbit_context'] = (self.steps,remaining,None)
         if remaining is not None:
             from models.local_association import tail_options
             opts = tail_options(self.model.backbone,remaining,x.device)

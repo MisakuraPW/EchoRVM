@@ -6,7 +6,7 @@ SOURCE = 'b2a06c2f7f8f61b58089053906aebecb4525c1f71309969c2fe3ce85cacfcecb'
 
 
 def build(config,stage,source,device):
-    if stage['id'] not in ('E0','EC','EM','ES2','EFOV','U5SSL') or file_hash(source)!=SOURCE or not config['data']['ssl_train_only']:
+    if stage['id'] not in ('E0','EC','EM','ES2','EFOV','U5SSL','OrbitSSL') or file_hash(source)!=SOURCE or not config['data']['ssl_train_only']:
         raise ValueError('Expected TRAIN-only continuation from A-R400')
     exp = echo.build(config,stage,source,device)
     m = exp.model
@@ -25,6 +25,9 @@ def build(config,stage,source,device):
     m.zero_decoder_history = stage['id']=='EC'
     exp.pretraining_protocol.update(source=SOURCE,decoder_context='project_then_zero' if m.zero_decoder_history else 'original',
                                     data_epoch_offset=400)
+    if stage['id']=='OrbitSSL':
+        from .ar_orbit import attach
+        attach(exp,stage,device)
     if stage['id']=='U5SSL':
         m.paired_stem = True
         exp.native_config = dict(exp.native_config,paired_stem=True)

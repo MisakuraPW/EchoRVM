@@ -82,6 +82,9 @@ class ForwardTemporalMAE(FinalTemporalMAE):
         super().__init__(**config)
         self.forward_variant = config['forward_variant']
         self.paired_stem = bool(config.get('paired_stem',False))
+        if config.get('orbit',False):
+            from .orbit import Orbit
+            self.orbit = Orbit()
         if self.paired_stem and (self.forward_variant!='mid_read' or len(self.blocks)!=12 or
                 self.token_grid!=(8,14,14) or config.get('read_after_block',6)!=6):
             raise ValueError('U5 requires A-R400 geometry')
@@ -196,7 +199,7 @@ class ForwardTemporalMAE(FinalTemporalMAE):
             return keep + (keep//2 if clip_index % 2 == 0 else -(keep//2))
         return keep
 
-    def encode_current(self, clip, mask, previous, visible_indices=None):
+    def encode_current(self, clip, mask, previous, visible_indices=None, *, orbit_context=None):
         if self.forward_variant == 'content_write':
             return super().encode_current(clip, mask, previous, visible_indices=visible_indices)
         tokens = self.patch_embed(self._normalize_input(clip))
@@ -207,7 +210,16 @@ class ForwardTemporalMAE(FinalTemporalMAE):
             tokens = tokens[~mask].reshape(len(clip), -1, self.embed_dim)
         tokens = self.run_blocks(tokens, self.blocks[:self.read_after_block])
         if previous is not None:
-            tokens = self._call(self.feature_fusion, tokens, previous.to(tokens))
+            fused = self._call(self.feature_fusion, tokens, previous.to(tokens))
+            if hasattr(self,'orbit'):
+                if orbit_context is None:
+                    raise ValueError('Missing explicit history length')
+                step,remaining,trace = orbit_context
+                delta,b = self.orbit(tokens,previous,step,remaining)
+                if trace is not None:
+                    trace.append((b,delta.detach(),(fused.detach()-tokens.detach()).float().square().mean()))
+                fused = (fused.reshape(len(tokens),8,-1,384)+delta.to(fused)[:,:,None]).reshape_as(fused)
+            tokens = fused
         tokens = self.norm(self.run_blocks(tokens, self.blocks[self.read_after_block:]))
         # There is no history-free layer-12 H here. Metadata explicitly identifies this exit.
         return tokens, tokens

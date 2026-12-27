@@ -13,14 +13,15 @@ def supported(model):
                         for layer in model.modules()))
 
 
-def local_objective(model, clip, mask, indices, state, *, return_encoded=False):
+def local_objective(model, clip, mask, indices, state, *, return_encoded=False, orbit_context=None):
     paired = getattr(model,'paired_stem',False)
     if paired:
         from models import paired_stem
         paths = paired_stem.encode(model,clip,mask,state,indices)
         encoded = raw = paths.mean(1)
     else:
-        encoded, raw = model.encode_current(clip, mask, state, visible_indices=indices)
+        opts = {} if orbit_context is None else dict(orbit_context=orbit_context)
+        encoded, raw = model.encode_current(clip, mask, state, visible_indices=indices,**opts)
     writing = raw if model.memory_write_source == 'local' else encoded
     if getattr(model, 'dynamics', None):
         pooled = model.write_summary(writing, mask, torch.ones_like(mask), state)
@@ -56,7 +57,7 @@ def enable_compiled_clips(model):
                                                    dynamic=True, fullgraph=True)
 
 
-def active_clip_loss(model, samples, seed, *, observer=None, mask_plan=None):
+def active_clip_loss(model, samples, seed, *, observer=None, mask_plan=None, relations=None):
     """Same per-window objective, but batch real clips across unequal lengths.
 
     A finished window leaves the active batch. No padding, state detachment,
@@ -115,7 +116,14 @@ def active_clip_loss(model, samples, seed, *, observer=None, mask_plan=None):
         indexed = model.frame_readout == 'repeat'
         indices = mask.to(torch.int8).argsort(dim=1, stable=True)[:, :keep] if indexed else None
         step_function = getattr(model, '_pipeline_compiled_clip', None)
-        if observer is not None:
+        if hasattr(model,'orbit'):
+            if step_function is not None or observer is not None:
+                raise ValueError('Orbit uses explicit eager segment indexing')
+            trace = [] if relations is not None else None
+            error,count,state = local_objective(model,clip,mask,indices,state,orbit_context=(step,None,trace))
+            if step and relations is not None:
+                relations.append((active,*trace[0]))
+        elif observer is not None:
             error, count, state, encoded = local_objective(model, clip, mask, indices, state, return_encoded=True)
             observer(clip, encoded, orders.index_select(0, ids), indices, ids, active)
         else:

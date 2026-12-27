@@ -79,6 +79,8 @@ def forward(net,samples,*,dense=False,recompute=False,frame_refiner=None,ef_read
                   for j,t in enumerate(samples[i]['targets']) if start<=t<start+16]
 
         opts = {}
+        if hasattr(net.backbone,'orbit'):
+            opts['orbit_context'] = (start//16,[samples[i]['nframes']-start for i in live],None)
         if getattr(net.backbone,'dynamics',None)=='twin':
             opts['remaining'] = [samples[i]['nframes']-start for i in live]
         if getattr(net.backbone,'dynamics',None) in ('assoc','regional','weighted'):
