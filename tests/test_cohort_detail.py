@@ -1,0 +1,28 @@
+import collections
+import unittest
+import numpy as np
+import torch
+from tools.cohort_detail import Detail,align,loss,unique
+
+
+class DetailTest(unittest.TestCase):
+    def test_fit(self):
+        x = torch.arange(112.).reshape(1,1,112,1).expand(1,1,112,112)
+        z = align(x,(13,0,86,112),(25,0,173,224))
+        self.assertAlmostEqual(float(z[0,0,111,10]),55.5,places=4)
+
+    def test_targets(self):
+        a = np.eye(2)
+        counts = collections.Counter()
+        out = unique([(1,a),(1,a),(2,a),(2,2*a),(3,0*a)],counts)
+        self.assertEqual(list(out),[1])
+        self.assertEqual(counts,dict(duplicates=1,conflicts=1))
+
+    def test_identity(self):
+        torch.set_num_threads(1)
+        for classes in (2,5):
+            net = Detail(classes)
+            x,z = torch.rand(2,32,32),torch.randn(2,classes,32,32)
+            self.assertTrue(torch.equal(net(x,z),z))
+            loss(net,[[(x,z,torch.randint(classes,x.shape))]]).backward()
+            self.assertGreater(float(net.finish[1].weight.grad.norm()),0)
