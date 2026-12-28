@@ -98,7 +98,7 @@ def build(cfg,stage,source,device):
     if stage['id'] in ('U5','AOrbit'):
         if parent!=stage['continuation_sha'] or stage['parent']!=SSL:
             raise ValueError('Unexpected continuation source')
-    elif stage['id'] not in ('P3','U3','R4','QEF','DMove','CBalance','RQuery') or parent!=SSL:
+    elif stage['id'] not in ('P3','U3','R4','QEF','DMove','CBalance','RQuery','Reach') or parent!=SSL:
         raise ValueError('Only A-R epoch 400 accepted')
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
     data = cfg['data']
@@ -135,7 +135,11 @@ def build(cfg,stage,source,device):
     em = js._load_manifest(ef['data']['manifest'])
     if 'test' in sm or 'test' in em:
         raise ValueError('Unexpected heldout manifest')
-    train = ar_t6.Shifted(js.Union(sm,em,'train',42,seg['data']['augmentation'],limit=data.get('patient_cap')))
+    wrapper = ar_t6.Shifted
+    if stage['id']=='Reach':
+        from .ar_reach import Reach
+        wrapper = Reach
+    train = wrapper(js.Union(sm,em,'train',42,seg['data']['augmentation'],limit=data.get('patient_cap')))
     val = js.Union(sm,em,'val',42,limit=data.get('patient_cap'))
     assert not {r[0] for r in train.records}&{r[0] for r in val.records}
     if not cfg['smoke']:
@@ -153,6 +157,8 @@ def build(cfg,stage,source,device):
     if stage['id']=='CBalance':
         meta['loss'] += '; .04 polarity BCE, .9/.1 larger/smaller, tied or same tubelet zero'
     exp = Once(net.to(device),train,val,'joint',meta,True,False)
+    if stage['id']=='Reach':
+        meta['origin'] = 'TRAIN Reach v1; JO-to-Reach first pair matrix row-major none/64/80/96/112/128'
     if stage['id']=='QEF':
         exp.qef_scale = stage['calibration']['scale']
         meta['loss'] += '; EF=TRAIN scaled CRPS .70 posterior + .15 W + .15 O'
