@@ -14,17 +14,22 @@ class FullMass:
         self.rows = {}
         self.history = None
         self.trace = [] if trace else None
+        self.regions = []
 
     def __call__(self,head,desc,ids,*,state=None):
         old = self.history
         if old is not None:
             index = [self.rows[i] for i in ids]
-            if hasattr(head,'rquery'):
+            if hasattr(head,'rquery') or hasattr(head,'chord'):
                 old = type(old)(old.mean[index],old.mass[index])
             else:
                 old = je.History(old.mean[index],old.log_z[index],old.count)
         with torch.autocast(desc.device.type,enabled=False):
-            if hasattr(head,'rquery'):
+            if hasattr(head,'chord'):
+                pos = je.flat_sinusoid(64,64).to(desc.device)
+                y,self.history,md = head.chord.read(head,head.project(desc.float()),pos,state,old)
+                self.regions.append((64+16*len(self.regions),ids,md))
+            elif hasattr(head,'rquery'):
                 pos = je.flat_sinusoid(64,64).to(desc.device)
                 y,self.history = head.rquery.read(head,head.project(desc.float()),pos,state,old)
             else:

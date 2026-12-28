@@ -49,13 +49,19 @@ def probe(exp):
     check = {}
     detail = hasattr(net,'pair_detail')
     query = hasattr(net.ef,'rquery')
+    chord = hasattr(net.ef,'chord')
+    if chord:
+        samples = [next(s for s in (exp.train[j] for j,(key,ts,n,_) in enumerate(exp.train.records)
+                    if key in exp.chord_pairs and n>=128) if max(s['targets'])<128)]
     for step in range(3 if detail or query else 2):
         opt.zero_grad(set_to_none=True)
         reader = (p3.ar_qef.Reader if getattr(net.ef,'qef',False) else p3.FullMass)(trace=True)
         ranks = {} if twin else None
         motion = {} if moving else None
         polarity = {} if balance else None
-        pred,z = p3.js.forward(net,samples,recompute=True,ef_reader=reader,ranks=ranks,motion=motion,polarity=polarity)
+        states = []
+        pred,z = p3.js.forward(net,samples,recompute=True,ef_reader=reader,ranks=ranks,motion=motion,polarity=polarity,
+                              state_observer=(lambda s,t,ids: states.append(s)) if chord else None)
         f = p3.final_loss(net,samples,z)
         with torch.no_grad():
             actual,_ = p3.live.packed(net,samples)
@@ -85,6 +91,16 @@ def probe(exp):
         if isinstance(reader,p3.ar_qef.Reader):
             e = reader.loss(samples)*exp.qef_scale
         loss = e/4+(s+f)/.16
+        if chord:
+            c = net.ef.chord
+            aux = p3.ar_rchord.auxiliary(net.ef,reader,samples,exp.chord_pairs)
+            if not step:
+                g = torch.autograd.grad(aux,[c.shape.weight,c.delta.weight],retain_graph=True)
+                check.update(shape=float(g[0].norm()),delta=float(g[1].norm()))
+            else:
+                g = torch.autograd.grad(pred[0][4],[c.delta.weight,states[7]],retain_graph=True)
+                check.update(ef_delta=float(g[0].norm()),ef_current=float(g[1].norm()))
+            loss = loss+.06*aux
         if balance:
             b = net.ef.balance
             aux = p3.phase_balance.training(net.ef,samples,polarity)
@@ -148,7 +164,7 @@ def p3_gate(dest, result, arm):
     change['eligible'] = (change['M']<=-.05 and max(change['instant'],change['last'])<=.02
                           and max(change['late192'],change['low128'])<=.05
                           and min(change['dice_pp'],change['global_pp'])>=-.05)
-    if arm in ('DMove','AOrbit','CBalance','RQuery','Reach'):
+    if arm in ('DMove','AOrbit','CBalance','RQuery','Reach','RChord'):
         def dice_route(d):
             return min(d['dice_pp'],d['global_pp'])>=.05 and max(d['M'],d['instant'],d['last'])<=.03
         change['eligible'] |= dice_route(change)
@@ -256,7 +272,8 @@ def run(cfg,smoke):
             if not path.exists():
                 version = dict(P3=p3.VERSION,U3=p3.DETAIL_VERSION,R4=p3.TWIN_VERSION,U5=p3.PAIR_VERSION,
                                QEF=p3.ar_qef.VERSION,DMove=p3.dense_motion.VERSION,AOrbit=p3.ORBIT_VERSION,
-                               CBalance=p3.phase_balance.VERSION,RQuery=p3.ar_rquery.VERSION,Reach=p3.VERSION)[arm]
+                               CBalance=p3.phase_balance.VERSION,RQuery=p3.ar_rquery.VERSION,Reach=p3.VERSION,
+                               RChord=p3.ar_rchord.VERSION)[arm]
                 atomic_torch_save(dict(version=version,model=snap['model'],source=source_hash,parent=p3.SSL,
                                        config=exp.native_config,eps=exp.model.seg.norm.eps),path)
             candidate = p3.load(path,'cuda')
@@ -277,9 +294,22 @@ def run(cfg,smoke):
                          separation=float((state[:,0]-state[:,1]).square().mean().sqrt()),
                          write_std=float(logits.sigmoid().std(1,unbiased=False).mean())))
                 candidate.backbone.observe = record
-            mirror = detail_mirror(candidate,x) if arm in ('U3','U5','QEF','DMove','AOrbit','CBalance','RQuery','Reach') else report.jr.mirror(candidate,candidate,x)
+            mirror = detail_mirror(candidate,x) if arm in ('U3','U5','QEF','DMove','AOrbit','CBalance','RQuery','Reach','RChord') else report.jr.mirror(candidate,candidate,x)
             if arm=='RQuery':
                 mirror['train_diagnostics'] = p3.ar_rquery.diagnostic(candidate,x)
+            if arm=='RChord':
+                proof_stats = candidate.ef.chord.stats.cpu()
+                assert torch.equal(proof_stats,exp.model.ef.chord.stats.cpu())
+                stats = dict(train_stats=proof_stats.tolist())
+                exp.train.set_epoch(0)
+                ids = [i for i,(key,ts,n,_) in enumerate(exp.train.records)
+                       if key in exp.chord_pairs and n>=128 and max(ts)<128][:8]
+                panel = [exp.train[i] for i in ids]
+                reader = p3.FullMass()
+                with torch.no_grad():
+                    p3.js.forward(candidate,panel,ef_reader=reader)
+                    p3.ar_rchord.auxiliary(candidate.ef,reader,panel,exp.chord_pairs,stats)
+                mirror['train_diagnostics'] = stats
             if arm in ('DMove','CBalance'):
                 mirror['train_diagnostics'] = motion_check(candidate,exp.train)
             if arm=='R4':
@@ -293,7 +323,7 @@ def run(cfg,smoke):
             if not smoke:
                 write_json(dest/'timing.json',ref.names(report.timing(models,x),arm))
                 decision = gate(read(dest/'val.json'),arm)
-                lock_selection(dest/'decision.json',p3_gate(dest,decision,arm) if arm in ('QEF','DMove','AOrbit','CBalance','RQuery','Reach') else decision)
+                lock_selection(dest/'decision.json',p3_gate(dest,decision,arm) if arm in ('QEF','DMove','AOrbit','CBalance','RQuery','Reach','RChord') else decision)
                 lock_selection(dest/'TEST_LOCK.json',dict(proof,val=file_hash(dest/'val.json')))
                 if not (dest/'test.json').exists():
                     evaluate(models,parent.heldout(cfg,exp),dest,anchor,'test',False,arm)
@@ -306,7 +336,7 @@ if __name__=='__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('action',choices=['plan','smoke','run'])
     parser.add_argument('--tag',required=True,type=report.safe_name)
-    parser.add_argument('--arm',choices=['P3','U3','R4','QEF','DMove','CBalance','RQuery','Reach'],default='P3')
+    parser.add_argument('--arm',choices=['P3','U3','R4','QEF','DMove','CBalance','RQuery','Reach','RChord'],default='P3')
     args = parser.parse_args()
     cfg = plan(args.tag,args.action=='smoke',args.arm)
     if args.action!='plan':

@@ -173,7 +173,8 @@ def packed(model,samples,extra=None,*,alt_head=None):
                         r.h = r.h[ix]
                     elif r.h is not None:
                         r.h = type(r.h)(r.h.mean[ix],r.h.mass[ix])
-                state = stream.state[[live.index(i) for i in complete]] if hasattr(r.head,'rquery') else None
+                current = hasattr(r.head,'rquery') or hasattr(r.head,'chord')
+                state = stream.state[[live.index(i) for i in complete]] if current else None
                 value = r.push(subset,state=state)
                 if value is not None:
                     for i,pred in zip(complete,value,strict=True):

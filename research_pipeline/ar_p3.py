@@ -3,7 +3,7 @@ import torch
 from torch import nn
 from . import ar_joint_stream as js, ar_jm as live, ar_t6, ar_jf
 from .ar_jalign import FullMass
-from . import ar_qef, ar_rquery
+from . import ar_qef, ar_rquery, ar_rchord
 from models import dense_motion,phase_balance
 from .artifacts import digest, file_hash
 
@@ -84,6 +84,10 @@ class Once(ar_t6.jo.StartStream):
             aux = phase_balance.training(self.model.ef,samples,polarity)
             if aux is not None:
                 loss = loss+.04*aux
+        if hasattr(self.model.ef,'chord'):
+            aux = ar_rchord.auxiliary(self.model.ef,reader,samples,self.chord_pairs)
+            if aux is not None:
+                loss = loss+.03*aux
         return loss
 
     def evaluate_batch(self,samples,boundaries=False):
@@ -98,7 +102,7 @@ def build(cfg,stage,source,device):
     if stage['id'] in ('U5','AOrbit'):
         if parent!=stage['continuation_sha'] or stage['parent']!=SSL:
             raise ValueError('Unexpected continuation source')
-    elif stage['id'] not in ('P3','U3','R4','QEF','DMove','CBalance','RQuery','Reach') or parent!=SSL:
+    elif stage['id'] not in ('P3','U3','R4','QEF','DMove','CBalance','RQuery','Reach','RChord') or parent!=SSL:
         raise ValueError('Only A-R epoch 400 accepted')
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
     data = cfg['data']
@@ -156,7 +160,14 @@ def build(cfg,stage,source,device):
         meta['loss'] += '; .2 bidirectional mask transfer per patient, missing pairs zero; 48+16 EF'
     if stage['id']=='CBalance':
         meta['loss'] += '; .04 polarity BCE, .9/.1 larger/smaller, tied or same tubelet zero'
+    if stage['id']=='RChord':
+        pairs,stats = ar_rchord.calibrate(sm,em)
+        ar_rchord.install(net.ef,stats)
+        meta.update(chord_stats=stats.tolist(),valid_pairs=len(pairs))
+        meta['loss'] += '; .03 standardized regional smooth L1 after both traces, TRAIN only'
     exp = Once(net.to(device),train,val,'joint',meta,True,False)
+    if stage['id']=='RChord':
+        exp.chord_pairs = pairs
     if stage['id']=='Reach':
         meta['origin'] = 'TRAIN Reach v1; JO-to-Reach first pair matrix row-major none/64/80/96/112/128'
     if stage['id']=='QEF':
@@ -174,7 +185,7 @@ def load(path,device):
     elif obj['version']==PAIR_VERSION:
         if not obj['config']['paired_stem'] or obj['parent']!=SSL or len(obj['source'])!=64:
             raise ValueError('Invalid U5 deployment provenance')
-    elif obj['version'] not in (VERSION,DETAIL_VERSION,TWIN_VERSION,ar_qef.VERSION,dense_motion.VERSION,phase_balance.VERSION,ar_rquery.VERSION) or obj['source']!=SSL:
+    elif obj['version'] not in (VERSION,DETAIL_VERSION,TWIN_VERSION,ar_qef.VERSION,dense_motion.VERSION,phase_balance.VERSION,ar_rquery.VERSION,ar_rchord.VERSION) or obj['source']!=SSL:
         raise ValueError('Not P3')
     backbone = live.ForwardTemporalMAE(**obj['config'])
     live.prune(backbone)
@@ -196,6 +207,8 @@ def load(path,device):
         phase_balance.install(model.ef)
     if obj['version']==ar_rquery.VERSION:
         ar_rquery.install(model.ef)
+    if obj['version']==ar_rchord.VERSION:
+        ar_rchord.install(model.ef)
     if obj['version']==PAIR_VERSION:
         model.ef.individual_frames = True
     if obj['version']==DETAIL_VERSION:
