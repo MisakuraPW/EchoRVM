@@ -6,6 +6,23 @@ from tools.cohort_detail import Detail,align,loss,unique,score,complete
 
 
 class DetailTest(unittest.TestCase):
+    def test_spatial_exit(self):
+        from research_pipeline.spatial_exit import registered, SpatialExit
+        torch.set_num_threads(1)
+        tokens = torch.randn(2,196,384,requires_grad=True)
+        features = registered(tokens,(10,0,92,112),(20,0,184,224))
+        torch.testing.assert_close(features.flatten(2).transpose(1,2),tokens,atol=1e-5,rtol=1e-5)
+        net = SpatialExit(5)
+        x = torch.rand(2,224,224,requires_grad=True)
+        y = torch.randint(5,x.shape)
+        coarse = torch.full((2,5,224,224),float('nan'))
+        batch = [[(x,coarse,y,(0,0,224,224),None,features)]]
+        loss(net,batch).backward()
+        for t in (tokens,x,net.project[0].weight):
+            self.assertTrue(torch.isfinite(t.grad).all())
+            self.assertGreater(t.grad.norm().item(),0)
+        self.assertEqual(score(net,batch)['frames'],2)
+
     def test_total_area(self):
         y = np.ones(1000,dtype=np.uint8)
         y[500:] = 4

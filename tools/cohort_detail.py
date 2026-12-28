@@ -87,7 +87,7 @@ def target(y,fit):
 
 
 @torch.no_grad()
-def extract(net,name,rows,archive,smoke,split):
+def extract(net,name,rows,archive,smoke,split,semantic=False):
     root = data.CACHE/name if name=='CardiacNet' else data.PRIVATE
     count = collections.Counter()
     groups = []
@@ -121,7 +121,14 @@ def extract(net,name,rows,archive,smoke,split):
             fit = meta['fit_yxhw']
             image = np.load(root/meta['rel'],mmap_mode='r',allow_pickle=False)
             assert image.shape==(len(r['pixels']),224,224)
-            tokens,ef,z,y = core.trajectory(net,r,0)
+            captured = []
+            if semantic:
+                hook = net['seg'].register_forward_pre_hook(lambda _,args:captured.append(args[0]))
+            try:
+                tokens,ef,z,y = core.trajectory(net,r,0)
+            finally:
+                if semantic:
+                    hook.remove()
             r['frozen'] = nonseg(net,r,tokens,ef)
             r['detail_fit'] = fit
             r['gray'] = image
@@ -147,9 +154,15 @@ def extract(net,name,rows,archive,smoke,split):
                     keep = np.arange(len(times))
                 if len(keep):
                     coarse = z[[planes[k] for k in keep]]
-                    group.append((torch.as_tensor(image[[times[k] for k in keep]],device='cuda').float(),
-                                  align(coarse,r['fit'],fit),torch.as_tensor(truth[keep],device='cuda'),
-                                  fit,[masks[times[k]] for k in keep] if split!='train' else None))
+                    item = (torch.as_tensor(image[[times[k] for k in keep]],device='cuda').float(),
+                            align(coarse,r['fit'],fit),torch.as_tensor(truth[keep],device='cuda'),
+                            fit,[masks[times[k]] for k in keep] if split!='train' else None)
+                    if semantic:
+                        from research_pipeline.spatial_exit import registered
+                        features, = captured
+                        assert len(features)==len(z)
+                        item += (registered(features[[planes[k] for k in keep]],r['fit'],fit),)
+                    group.append(item)
             count['videos'] += 1
         if group:
             groups.append(group)
@@ -191,11 +204,18 @@ def replay(net,exit_layer,cases):
                     pred = reader.push(d)
                     if pred is not None:
                         reads.append(pred.squeeze())
-                native_logits = net['seg'](out['features'][0],14).float()
+                semantic = getattr(exit_layer,'semantic',False)
+                if not semantic:
+                    native_logits = net['seg'](out['features'][0],14).float()
                 gray = torch.tensor(r['gray'][i:i+n],device='cuda',dtype=torch.float32)
                 torch.cuda.synchronize()
                 start = time.perf_counter()
-                z = align(native_logits,r['fit'],r['detail_fit']).repeat_interleave(2,0)[:n]
+                if semantic:
+                    from research_pipeline.spatial_exit import registered
+                    z = registered(out['features'][0],r['fit'],r['detail_fit'])
+                else:
+                    z = align(native_logits,r['fit'],r['detail_fit'])
+                z = z.repeat_interleave(2,0)[:n]
                 mask = exit_layer(gray,z).argmax(1)
                 torch.cuda.synchronize()
                 times.append((time.perf_counter()-start)*1000)
@@ -212,7 +232,10 @@ def replay(net,exit_layer,cases):
 def loss(net,batch):
     xs,zs,ys,weights = [],[],[],[]
     for group in batch:
-        for x,z,y,*_ in group:
+        for x,z,y,*extra in group:
+            if getattr(net,'semantic',False):
+                z = extra[-1]
+                x = (x*random.uniform(.9,1.1)+random.uniform(-.025,.025)).clamp(0,1)
             # One horizontal reflection for the whole video and both resolutions.
             if random.random()<.5:
                 x,z,y = [v.flip(-1) for v in (x,z,y)]
@@ -238,7 +261,9 @@ def score(net,groups,native_space=False,complete_only=False):
     frames = 0
     for group in groups:
         values = []
-        for x,z,y,fit,masks in group:
+        for x,z,y,fit,masks,*extra in group:
+            if getattr(net,'semantic',False):
+                z = extra[0]
             if complete_only:
                 keep = [i for i,m in enumerate(masks) if complete(m)]
                 if not keep:
@@ -289,7 +314,7 @@ def fit(net,train,val,dest,ckpt,stamp,smoke,complete_only):
         net.load_state_dict(old['model'])
         opt.load_state_dict(old['optimizer'])
         epoch,chosen,best,history = [old[k] for k in ('epoch','chosen','best','history')]
-    else:
+    elif not getattr(net,'semantic',False):
         x,z,*_ = train[0][0]
         with torch.no_grad():
             assert torch.equal(net(x,z),z)
@@ -328,7 +353,7 @@ def report(net,exit_layer,bundle):
     answer = dict(counts=counts,online=replay(net,exit_layer,cases),
                 grid224=dict(parent=score(None,groups),detail=score(exit_layer,groups)),
                 native=dict(parent=score(None,groups,True),detail=score(exit_layer,groups,True)))
-    if 'complete_before_resize' in counts and groups[0][0][-1] is not None:
+    if 'complete_before_resize' in counts and groups[0][0][4] is not None:
         for key,native_space in [('complete224',False),('complete_native',True)]:
             answer[key] = dict(parent=score(None,groups,native_space,True),
                                detail=score(exit_layer,groups,native_space,True))
@@ -361,16 +386,22 @@ def run(args):
     net.load_state_dict(load(source/'ckpt/ft_selected.pt',best['sha'],locked['identity'],best['epoch']))
     net.eval().requires_grad_(False)
     torch.manual_seed(42)
-    layer = Detail(core.CLASSES[name]).cuda()
+    if args.semantic:
+        from research_pipeline import spatial_exit
+        layer = spatial_exit.SpatialExit(core.CLASSES[name]).cuda()
+    else:
+        layer = Detail(core.CLASSES[name]).cuda()
     plan = dict(source=locked,smoke=smoke,name=name,seed=42,
                 code=[core.file_hash(p) for p in (__file__,core.__file__,data.__file__,
                       sys.modules[Scale.__module__].__file__)],params=sum(p.numel() for p in layer.parameters()),
                 min_native_foreground=1000 if name=='CardiacNet' else None,
                 selection='highest eligible patient mean Dice at 224; first tie; AdamW .0003 batch8 max30 patience6')
+    if args.semantic:
+        plan.update(semantic=core.file_hash(spatial_exit.__file__))
     bind(result/'plan.json',plan)
     if (result/'DONE.json').exists():
         return
-    get = lambda split:extract(net,name,splits[split],archive,smoke,split)
+    get = lambda split:extract(net,name,splits[split],archive,smoke,split,args.semantic)
     lock = result/'VAL_LOCK.json'
     if not lock.exists():
         train = get('train')
@@ -400,4 +431,5 @@ if __name__=='__main__':
     parser.add_argument('dest',type=Path)
     parser.add_argument('mode',choices=['smoke','run'])
     parser.add_argument('--private',type=Path)
+    parser.add_argument('--semantic',action='store_true')
     run(parser.parse_args())
