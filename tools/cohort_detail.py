@@ -2,6 +2,7 @@
 import argparse
 import collections
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -311,7 +312,15 @@ def score(net,groups,native_space=False,complete_only=False):
                 confusion=m.tolist(),padding=None if native_space else pad[:c].tolist())
 
 
+def spatial_rate(epoch):
+    if epoch<=3:
+        return .001*epoch/3
+    return .00001+.000495*(1+math.cos(math.pi*(epoch-3)/57))
+
+
 def fit(net,train,val,dest,ckpt,stamp,smoke,complete_only):
+    semantic = getattr(net,'semantic',False)
+    limit,patience = (60,10) if semantic else (30,6)
     opt = torch.optim.AdamW(net.parameters(),lr=.0003,weight_decay=.01)
     path = ckpt/'resume.pt'
     epoch,chosen,best,history = 0,0,-1.,[]
@@ -325,8 +334,10 @@ def fit(net,train,val,dest,ckpt,stamp,smoke,complete_only):
         x,z,*_ = train[0][0]
         with torch.no_grad():
             assert torch.equal(net(x,z),z)
-    while epoch<(1 if smoke else 30) and epoch-chosen<6:
+    while epoch<(1 if smoke else limit) and epoch-chosen<patience:
         epoch += 1
+        if semantic:
+            opt.param_groups[0]['lr'] = spatial_rate(epoch)
         random.seed(42+epoch)
         order = random.sample(train,len(train))
         net.train()
@@ -347,6 +358,8 @@ def fit(net,train,val,dest,ckpt,stamp,smoke,complete_only):
             best,chosen = metric,epoch
             core.save(ckpt/'best.pt',dict(model=net.state_dict(),identity=stamp,epoch=epoch))
         report = dict(epoch=epoch,loss=total/len(order),dice=metric,chosen=chosen,seconds=time.perf_counter()-start)
+        if semantic:
+            report['lr'] = spatial_rate(epoch)
         history.append(report)
         print(report,flush=True)
         core.save(path,dict(model=net.state_dict(),optimizer=opt.state_dict(),epoch=epoch,
@@ -395,6 +408,8 @@ def run(args):
     torch.manual_seed(42)
     if args.semantic:
         from research_pipeline import spatial_exit
+        from tools.run_cardiac_ce import OLD
+        assert name=='CardiacNet' and best['sha']==OLD and best['epoch']==19
         layer = spatial_exit.SpatialExit(core.CLASSES[name]).cuda()
     else:
         layer = Detail(core.CLASSES[name]).cuda()
@@ -404,7 +419,8 @@ def run(args):
                 min_native_foreground=1000 if name=='CardiacNet' else None,
                 selection='highest eligible patient mean Dice at 224; first tie; AdamW .0003 batch8 max30 patience6')
     if args.semantic:
-        plan.update(semantic=core.file_hash(spatial_exit.__file__))
+        plan.update(semantic=core.file_hash(spatial_exit.__file__),
+                    selection='highest complete patient Dice at 224; first tie; AdamW batch8 warm3 .001 cosine .00001 max60 patience10')
     bind(result/'plan.json',plan)
     if (result/'DONE.json').exists():
         return

@@ -6,6 +6,13 @@ from tools.cohort_detail import Detail,align,loss,unique,score,complete
 
 
 class DetailTest(unittest.TestCase):
+    def test_semantic_schedule(self):
+        from tools.cohort_detail import spatial_rate
+        rates = [spatial_rate(i) for i in range(1,61)]
+        self.assertEqual(max(rates),.001)
+        self.assertAlmostEqual(rates[-1],.00001)
+        self.assertTrue(all(a>b for a,b in zip(rates[2:],rates[3:])))
+
     def test_train_smoke_keeps_native_masks(self):
         from tools.cohort_detail import native_for_scoring
         args = ({7:'a',12:'b'},[7,12],[1])
