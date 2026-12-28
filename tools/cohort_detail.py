@@ -79,6 +79,13 @@ def native(r,targets):
             yield t['frame0'],(mask>0).astype(np.uint8)
 
 
+def native_for_scoring(masks,times,keep,split,smoke):
+    # Smoke reuses TRAIN as the scoring split and never opens held-out masks.
+    if split=='train' and not smoke:
+        return None
+    return [masks[times[k]] for k in keep]
+
+
 def target(y,fit):
     i,j,h,w = fit
     t = np.zeros((224,224),np.uint8)
@@ -156,7 +163,7 @@ def extract(net,name,rows,archive,smoke,split,semantic=False):
                     coarse = z[[planes[k] for k in keep]]
                     item = (torch.as_tensor(image[[times[k] for k in keep]],device='cuda').float(),
                             align(coarse,r['fit'],fit),torch.as_tensor(truth[keep],device='cuda'),
-                            fit,[masks[times[k]] for k in keep] if split!='train' else None)
+                            fit,native_for_scoring(masks,times,keep,split,smoke))
                     if semantic:
                         from research_pipeline.spatial_exit import registered
                         features, = captured

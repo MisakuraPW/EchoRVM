@@ -6,6 +6,13 @@ from tools.cohort_detail import Detail,align,loss,unique,score,complete
 
 
 class DetailTest(unittest.TestCase):
+    def test_train_smoke_keeps_native_masks(self):
+        from tools.cohort_detail import native_for_scoring
+        args = ({7:'a',12:'b'},[7,12],[1])
+        self.assertEqual(native_for_scoring(*args,'train',True),['b'])
+        self.assertIsNone(native_for_scoring(*args,'train',False))
+        self.assertEqual(native_for_scoring(*args,'val',False),['b'])
+
     def test_spatial_exit(self):
         from research_pipeline.spatial_exit import registered, SpatialExit
         torch.set_num_threads(1)
