@@ -35,6 +35,10 @@ def align(z, small, large):
     return F.grid_sample(z,grid,padding_mode='border',align_corners=False)
 
 
+def complete(y):
+    return np.count_nonzero(y)>=1000
+
+
 def unique(items,counts):
     masks,conflict = {},set()
     for t,y in items:
@@ -106,6 +110,12 @@ def extract(net,name,rows,archive,smoke,split):
         for r in case:
             r['pixels'] = core.video(r)
             masks = unique(native(r,targets),count)
+            if name=='CardiacNet':
+                full = {t:y for t,y in masks.items() if complete(y)}
+                count['nonempty_before_filter'] += len(masks)
+                count['complete_before_resize'] += len(full)
+                if split=='train':
+                    masks = full
             record = r['records'][r['key']] if name=='CardiacNet' else idx[r['key']]
             meta = record['outputs']['224']
             fit = meta['fit_yxhw']
@@ -222,13 +232,18 @@ def loss(net,batch):
 
 
 @torch.no_grad()
-def score(net,groups,native_space=False):
+def score(net,groups,native_space=False,complete_only=False):
     totals,patients,parts = [],[],collections.defaultdict(list)
     pad = np.zeros(5,np.int64)
     frames = 0
     for group in groups:
         values = []
         for x,z,y,fit,masks in group:
+            if complete_only:
+                keep = [i for i,m in enumerate(masks) if complete(m)]
+                if not keep:
+                    continue
+                x,z,y,masks = x[keep],z[keep],y[keep],[masks[i] for i in keep]
             out = net(x,z) if net is not None else z
             i,j,h,w = fit
             c = out.size(1)
@@ -264,7 +279,7 @@ def score(net,groups,native_space=False):
                 confusion=m.tolist(),padding=None if native_space else pad[:c].tolist())
 
 
-def fit(net,train,val,dest,ckpt,stamp,smoke):
+def fit(net,train,val,dest,ckpt,stamp,smoke,complete_only):
     opt = torch.optim.AdamW(net.parameters(),lr=.0003,weight_decay=.01)
     path = ckpt/'resume.pt'
     epoch,chosen,best,history = 0,0,-1.,[]
@@ -295,7 +310,7 @@ def fit(net,train,val,dest,ckpt,stamp,smoke):
                 total += value.item()
             assert torch.nn.utils.clip_grad_norm_(net.parameters(),1.,error_if_nonfinite=True)>0
             opt.step()
-        metric = score(net.eval(),val)['dice']
+        metric = score(net.eval(),val,complete_only=complete_only)['dice']
         if metric>best:
             best,chosen = metric,epoch
             core.save(ckpt/'best.pt',dict(model=net.state_dict(),identity=stamp,epoch=epoch))
@@ -310,9 +325,14 @@ def fit(net,train,val,dest,ckpt,stamp,smoke):
 
 def report(net,exit_layer,bundle):
     groups,counts,cases = bundle
-    return dict(counts=counts,online=replay(net,exit_layer,cases),
+    answer = dict(counts=counts,online=replay(net,exit_layer,cases),
                 grid224=dict(parent=score(None,groups),detail=score(exit_layer,groups)),
                 native=dict(parent=score(None,groups,True),detail=score(exit_layer,groups,True)))
+    if 'complete_before_resize' in counts and groups[0][0][-1] is not None:
+        for key,native_space in [('complete224',False),('complete_native',True)]:
+            answer[key] = dict(parent=score(None,groups,native_space,True),
+                               detail=score(exit_layer,groups,native_space,True))
+    return answer
 
 
 def run(args):
@@ -345,7 +365,8 @@ def run(args):
     plan = dict(source=locked,smoke=smoke,name=name,seed=42,
                 code=[core.file_hash(p) for p in (__file__,core.__file__,data.__file__,
                       sys.modules[Scale.__module__].__file__)],params=sum(p.numel() for p in layer.parameters()),
-                selection='highest patient mean Dice at 224; first tie; AdamW .0003 batch8 max30 patience6')
+                min_native_foreground=1000 if name=='CardiacNet' else None,
+                selection='highest eligible patient mean Dice at 224; first tie; AdamW .0003 batch8 max30 patience6')
     bind(result/'plan.json',plan)
     if (result/'DONE.json').exists():
         return
@@ -354,10 +375,10 @@ def run(args):
     if not lock.exists():
         train = get('train')
         val = train if smoke else get('val')
-        chosen = fit(layer,train[0],val[0],result,ckpt,digest(plan),smoke)
+        chosen = fit(layer,train[0],val[0],result,ckpt,digest(plan),smoke,name=='CardiacNet' and not smoke)
         layer.load_state_dict(load(ckpt/'best.pt',chosen['sha'],digest(plan),chosen['epoch']))
         detail = report(net,layer.eval(),val)
-        assert abs(detail['grid224']['detail']['dice']-chosen['dice'])<1e-7
+        assert abs(detail.get('complete224',detail['grid224'])['detail']['dice']-chosen['dice'])<1e-7
         core.save(result/'training_counts.json',train[1])
         core.save(result/'val.json',detail)
         bind(lock,dict(chosen,val=core.file_hash(result/'val.json')))

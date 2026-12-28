@@ -2,10 +2,16 @@ import collections
 import unittest
 import numpy as np
 import torch
-from tools.cohort_detail import Detail,align,loss,unique,score
+from tools.cohort_detail import Detail,align,loss,unique,score,complete
 
 
 class DetailTest(unittest.TestCase):
+    def test_total_area(self):
+        y = np.ones(1000,dtype=np.uint8)
+        y[500:] = 4
+        self.assertTrue(complete(y))
+        self.assertFalse(complete(y[:-1]))
+
     def test_native_counts_tiny_target(self):
         y = torch.zeros(2,224,224,dtype=torch.uint8)
         y[0,100,100] = 1
