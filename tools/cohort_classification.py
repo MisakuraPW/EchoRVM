@@ -112,6 +112,35 @@ def cardiac_eval(net,head,batch):
     return result
 
 
+@torch.no_grad()
+def acquisition_audit(base,head,batch,rows):
+    # Metadata is only consulted after inference; soft area is not accuracy.
+    x,y = batch
+    predictions = {'parent':base['PAH'](x[0]).flatten(), 'region':head.eval()(*x)[:,0]}
+    assert len(rows)==len(y) and TASKS[0]=='PAH'
+    strata = {}
+    for i,r in enumerate(rows):
+        assert y[i,0].item()==r['cls'].get('PAH',-1)
+        if y[i,0]<0:
+            continue
+        _,h,w = r['records'][r['key']]['thw']
+        key = f"{h}x{w}:" + ('nonempty' if any(m.any() for m in r['masks'].values()) else 'empty')
+        strata.setdefault(key,[]).append(i)
+        if (h,w)==(600,800):
+            strata.setdefault('600x800:all',[]).append(i)
+    result = {}
+    for key,ids in strata.items():
+        truth = y[ids,0].bool()
+        result[key] = dict(n=len(ids),positive=int(truth.sum()),
+                           mean_soft_area=x[2][ids,:4].mean(0).tolist())
+        for task,z in predictions.items():
+            result[key][task] = dict(fp=int(((z[ids]>=0)&~truth).sum()),
+                                     fn=int(((z[ids]<0)&truth).sum()))
+            if key=='600x800:all':
+                result[key][task].update(metrics(truth.long().tolist(),z[ids].tolist()))
+    return result
+
+
 def region_loss(out,y):
     valid = y>=0
     losses = F.binary_cross_entropy_with_logits(out,y.clamp_min(0).float(),reduction='none')
@@ -321,6 +350,10 @@ def run(args):
         core.save(result/'val.json',entry)
         bind(result/'VAL_LOCK.json',dict(identity=stamp,epoch=chosen,keep=keep,
              sha=core.file_hash(best_path),val=core.file_hash(result/'val.json')))
+        if card and not smoke:
+            net.load_state_dict(load(best_path,core.file_hash(best_path),stamp,chosen))
+            for split,batch in [('train',train),('val',val)]:
+                print('PAH audit',split,json.dumps(acquisition_audit(base,net,batch,splits[split])),flush=True)
         del train,val
     decision = read(result/'VAL_LOCK.json')
     assert decision['val']==core.file_hash(result/'val.json') and decision['identity']==stamp

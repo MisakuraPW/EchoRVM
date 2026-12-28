@@ -14,6 +14,22 @@ class Fake(nn.Module):
 
 
 class TestHeads(unittest.TestCase):
+    def test_audit_only_after_prediction(self):
+        from tools.cohort_classification import acquisition_audit,Region
+        base = {k:nn.Linear(384,1) for k in ('PAH','ASD')}
+        x = [torch.randn(3,d) for d in (384,32,16)]
+        x[1] = torch.randn(3,4,384)
+        y = torch.tensor([[0,1],[1,0],[1,0]])
+        rows = [dict(key=0,records={0:dict(thw=(10,600,800))},cls=dict(PAH=int(t)),
+                     masks={0:torch.tensor(i)}) for i,t in enumerate(y[:,0])]
+        head = Region(base)
+        a = acquisition_audit(base,head,(x,y),rows)
+        self.assertEqual(a['600x800:empty']['n'],1)
+        self.assertEqual(a['600x800:all']['positive'],2)
+        rows[0]['masks'][0] = torch.tensor(1)
+        b = acquisition_audit(base,head,(x,y),rows)
+        self.assertEqual(a['600x800:all'],b['600x800:all'])
+
     def test_views(self):
         torch.set_num_threads(1)
         net = Motion(Fake()).eval()
