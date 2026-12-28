@@ -157,7 +157,18 @@ def trajectory(model,r,epoch):
     return tokens.mean(1),ef,logits,y
 
 
-def example(model,case,epoch,stats):
+def supervised_seg_loss(logits, labels, dice, valid, cardiac_ce=False):
+    if not valid.any():
+        return None
+    loss = 1-dice[valid].mean()
+    if cardiac_ce:
+        assert logits.shape[1]==5
+        annotated = valid.any(1)
+        loss = loss + .3*F.cross_entropy(logits[annotated],labels[annotated].long())
+    return loss
+
+
+def example(model,case,epoch,stats,cardiac_ce=False):
     ef,diag = collections.defaultdict(list),collections.defaultdict(list)
     losses,seg,hard = [],[],[]
     for r in case:
@@ -173,8 +184,9 @@ def example(model,case,epoch,stats):
         total = target.sum((2,3))
         valid = total>0
         dice = (2*(prob*target).sum((2,3))+1e-5)/(prob.sum((2,3))+total+1e-5)
-        if valid.any():
-            seg.append(1-dice[valid].mean())
+        loss = supervised_seg_loss(p,y,dice,valid,cardiac_ce)
+        if loss is not None:
+            seg.append(loss)
         if stats is not None:
             pred = F.one_hot(p.argmax(1),p.size(1)).movedim(-1,1).float()[:,1:]
             hd = 2*(pred*target).sum((2,3))/(pred.sum((2,3))+total).clamp_min(1)
@@ -229,7 +241,7 @@ def evaluate(model,data):
     return result
 
 
-def train(model,data,val,root,smoke,identity):
+def train(model,data,val,root,smoke,identity,*,cardiac_ce=False):
     ssl = val is None
     stage = 'ssl' if ssl else 'ft'
     epochs = 1 if smoke else (400 if ssl else 50)
@@ -266,7 +278,7 @@ def train(model,data,val,root,smoke,identity):
             for i in range(0,len(group),micro):
                 block = group[i:i+micro]
                 with torch.autocast('cuda',dtype=torch.bfloat16):
-                    loss = ssl_loss(model,block,epoch) if ssl else example(model,block[0],epoch,None)
+                    loss = ssl_loss(model,block,epoch) if ssl else example(model,block[0],epoch,None,cardiac_ce)
                 if loss is None:
                     continue
                 (loss*len(block)/len(group)).backward()
