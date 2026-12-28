@@ -209,7 +209,8 @@ def run(args, out, ckpt):
     net = model(args.source, 'cuda', side=args.side, geometry=geometry, detail=args.detail,
                 align_tail=args.align_tail, mono_fit=mono_fit, view_detail=args.view_detail,
                 deep_detail=args.deep_detail, transverse=args.transverse, motion_detail=args.motion_detail,
-                token_detail=args.token_detail, plane_context=args.plane_context, xview=args.xview,cbalance=args.cbalance)
+                token_detail=args.token_detail, plane_context=args.plane_context, xview=args.xview,
+                cbalance=args.cbalance,xcov=args.xcov)
     net.wall = args.wall
     net.balance_backbone = args.balance_backbone
     net.contraction = args.contraction
@@ -323,7 +324,7 @@ def run(args, out, ckpt):
                         contrast='TRAIN only: add 0.25/20 * smoothL1(half difference of direct EF predictions '
                                  'vs half difference of calibrated A^2/L contraction proxies from TRAIN masks, '
                                  'beta=2); unchanged patient EF targets and inference.')
-    if args.cbalance:
+    if args.cbalance or args.xcov:
         if not args.smoke:
             ref = OUT/'result/camus_t6_contrast_20261221'
             if (file_hash(ref/'DONE.json')!='a42ce30686392d54d66c0906b2b6a38126f96f94d2a4aad37e2b94bdb7974c7c'
@@ -334,8 +335,12 @@ def run(args, out, ckpt):
                       'rates','effective_views','sampling','side','geometry_fit','contrast_fit','selection'):
                 if protocol[k]!=baseline[k]:
                     raise ValueError('V protocol differs: '+k)
+    if args.cbalance:
         protocol.update(arm=protocol['arm']+'_CBalance',cbalance=True,
                         polarity='TRAIN .04 BCE, .9/.1 by LV size at 112, skip ties and single pairs')
+    if args.xcov:
+        protocol.update(arm=protocol['arm']+'_XCov',xcov=True,
+                        condition='2CH centered 12x32 covariance; every 4CH L6 conditioned after own history')
     if args.xview:
         protocol.update(arm=protocol['arm']+'_XView',xview=True,
                         condition='4CH terminal S -> rank 32 residual after 2CH block 6 once; independent state reset')
@@ -348,7 +353,16 @@ def run(args, out, ckpt):
     lock = restore(net, ckpt, out, protocol)
     micro = read(out/'runtime.json')['micro']
     print('Restored VAL lock', lock, flush=True)
+    if args.xcov:
+        net.backbone.xcov.measure = []
     val = evaluate(net, validation, micro, native=True)
+    if args.xcov:
+        from research_pipeline.camus_transfer_xcov import benchmark
+        layer = net.backbone.xcov
+        power = torch.stack(layer.measure).sum(0)
+        layer.measure = None
+        val['xcov'] = dict(residual_ratio=float((power[0]/power[1]).sqrt()),
+                           transfer_bytes=1536,conditioned='4CH',**benchmark(net,validation))
     if not math.isclose(val['score'], lock['score'], abs_tol=1e-4):
         raise RuntimeError('VAL lock replay mismatch')
     write_json(out/'validation.json', val)
@@ -381,6 +395,7 @@ def main():
     p.add_argument('--contraction', action='store_true', help='Supervise each training view on its own change in LV width')
     p.add_argument('--view-contrast', action='store_true', help='Explain paired EF differences using TRAIN silhouettes')
     p.add_argument('--xview', action='store_true', help='Condition first 2CH clip on final 4CH state')
+    p.add_argument('--xcov',action='store_true',help='Condition 4CH on paired 2CH covariance')
     p.add_argument('--cbalance',action='store_true',help='Use polarity covariance in direct EF readout')
     p.add_argument('--centered-views', action='store_true', help='Train direct view contributions with a fixed patient mean')
     p.add_argument('--balance-backbone', action='store_true', help='Damp only direct EF gradients to the encoder')
@@ -399,7 +414,9 @@ def main():
     p.add_argument('--wall', action='store_true', help='Balance training errors on LV and LV+MYO boundaries')
     p.add_argument('--smoke', action='store_true', help='Development subset; never read TEST images or labels')
     args = p.parse_args()
-    if args.cbalance and not (args.view_contrast and args.biplane and args.align_tail and args.side==112
+    if args.xcov and args.cbalance:
+        p.error('XCov and CBalance are independent')
+    if (args.cbalance or args.xcov) and not (args.view_contrast and args.biplane and args.align_tail and args.side==112
                               and args.deep_detail and args.view_detail and args.transverse and args.pace and not args.xview):
         p.error('CBalance requires the original V protocol')
     if args.xview and not (args.view_contrast and args.biplane and args.align_tail and args.side==112):

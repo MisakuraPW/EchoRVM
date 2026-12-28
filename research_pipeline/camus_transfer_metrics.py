@@ -161,7 +161,7 @@ def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_
         raise ValueError('Mismatch between the model and the frame cache')
     outputs = torch.empty(n, 2, 4, side, side, device=data.labels.device)
     order = data.by_length
-    if hasattr(getattr(net,'backbone',None),'xview'):
+    if any(hasattr(getattr(net,'backbone',None),k) for k in ('xview','xcov')):
         if n%2 or micro%2:
             raise ValueError('XView needs both views for every patient')
         order = list(range(n))

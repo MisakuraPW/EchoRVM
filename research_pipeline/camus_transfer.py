@@ -229,7 +229,7 @@ def adapt_grid(net, side):
 
 def model(source, device, side=112, geometry=None, detail=False, align_tail=False, mono_fit=None,
           view_detail=False, deep_detail=False, transverse=False, motion_detail=False, token_detail=False,
-          plane_context=False, xview=False, cbalance=False):
+          plane_context=False, xview=False, cbalance=False, xcov=False):
     if plane_context and not (detail and deep_detail and view_detail):
         raise ValueError('Plane conditioning requires deep view refinement')
     if token_detail and not (detail and deep_detail):
@@ -261,6 +261,10 @@ def model(source, device, side=112, geometry=None, detail=False, align_tail=Fals
     if xview:
         from .camus_transfer_xview import condition
         net.backbone.xview = condition()
+    if xcov:
+        from .camus_transfer_xcov import Covariance
+        with torch.random.fork_rng(devices=[]):
+            net.backbone.xcov = Covariance()
     if cbalance:
         from models.phase_balance import install
         install(net.ef)
@@ -274,7 +278,7 @@ def from_protocol(source, device, protocol):
                  deep_detail=protocol.get('deep_detail',False), transverse=protocol.get('transverse',False),
                  motion_detail=protocol.get('motion_detail',False), token_detail=protocol.get('token_detail',False),
                  plane_context=protocol.get('plane_context',False),xview=protocol.get('xview',False),
-                 cbalance=protocol.get('cbalance',False))
+                 cbalance=protocol.get('cbalance',False),xcov=protocol.get('xcov',False))
 
 
 def paired_shape(net, logits):
@@ -320,7 +324,7 @@ def aligned_clip(x, lengths, t):
     return x[view, positions], padding
 
 
-def forward(net, x, lengths, *, return_planes=False, terminals=None, context=None):
+def forward(net, x, lengths, *, return_planes=False, terminals=None, context=None, bank=None):
     """Longest first. Retired rows are never passed to the next recurrent step."""
     if sorted(lengths, reverse=True) != lengths or len(x) != len(lengths) or min(lengths) < 2:
         raise ValueError('Bad CAMUS batch')
@@ -333,7 +337,10 @@ def forward(net, x, lengths, *, return_planes=False, terminals=None, context=Non
         if getattr(net, 'align_tail', False):
             clip, offset = aligned_clip(x[:k], ll[:k], t)
         video = clip[:, :, None].expand(-1, -1, 3, -1, -1)
-        if t==0 and context is not None:
+        if context is not None and hasattr(net.backbone,'xcov'):
+            from .camus_transfer_xcov import step
+            out = step(net.backbone,video,state[:k] if state is not None else None,context[:k])
+        elif t==0 and context is not None:
             from .camus_transfer_xview import first
             out = first(net.backbone, video, context)
         else:
@@ -359,6 +366,8 @@ def forward(net, x, lengths, *, return_planes=False, terminals=None, context=Non
             h = h.masked_fill((pos >= 16)[:, :, None], 0.)
         chunks.append(F.pad(h, (0, 0, 0, 0, 0, count-k)))
     sequence = torch.cat(chunks, 1)
+    if bank is not None:
+        bank.append(net.backbone.xcov.summarize(sequence,ll))
     if getattr(net, 'balance_backbone', False) and net.training:
         # Preserve readout values and head gradients; damp only its feedback to the encoder.
         fixed = sequence.detach()
@@ -377,7 +386,10 @@ def forward(net, x, lengths, *, return_planes=False, terminals=None, context=Non
 
 def predict(net, x, lengths, ids, images=None, *, polarity=None):
     """One stream pass for both tasks, including singleton and paired replay."""
-    if hasattr(getattr(net,'backbone',None),'xview'):
+    if hasattr(getattr(net,'backbone',None),'xcov'):
+        from .camus_transfer_xcov import paired
+        pred, coarse, tokens = paired(net,x,lengths,ids,forward)
+    elif hasattr(getattr(net,'backbone',None),'xview'):
         from .camus_transfer_xview import paired
         pred, coarse, tokens = paired(net,x,lengths,ids,forward)
     elif polarity is not None or (images is not None and hasattr(net.detail, 'lateral')):
@@ -505,6 +517,11 @@ def probe(net, data, effective):
                 if not 0 < norm < math.inf:
                     raise RuntimeError(f'Bad {name} gradient')
                 norms[name] = norm
+            if hasattr(net.backbone,'xcov'):
+                norm = float(net.backbone.xcov.out.weight.grad.norm())
+                if not 0<norm<math.inf:
+                    raise RuntimeError('Missing covariance gradient')
+                norms['xcov'] = norm
             if hasattr(net.ef,'balance'):
                 norm = float(net.ef.balance.polarity.weight.grad.norm())
                 if not 0<norm<math.inf:
