@@ -1,4 +1,6 @@
 import unittest
+from types import SimpleNamespace
+from tests.test_ar_jm import Backbone,Segment
 from unittest.mock import patch
 import numpy as np
 import torch
@@ -67,3 +69,26 @@ class ChordTest(unittest.TestCase):
         self.assertGreater(h.chord.delta.weight.grad.norm(),0)
         self.assertGreater(states.grad[0,-1].norm(),0)
         self.assertEqual(states.grad[1].norm(),0)
+
+    def test_postlock_alignment(self):
+        net = torch.nn.Module()
+        net.backbone,net.seg,net.ef,net.refiner = Backbone(),Segment(),self.h,p3.Refiner()
+        self.h.full_mass = True
+        torch.nn.init.normal_(self.h.chord.delta.weight,std=.01)
+        net.eval()
+        samples = [dict(video=torch.rand((n+15)//16*16,3,112,112),nframes=n,
+                        targets=(),patient=i) for i,n in enumerate([129,127,153,128])]
+        collected = {}
+        p3.live.packed(net,samples,regional128=collected)
+        self.assertEqual(set(collected),{0,2,3})
+        for i in collected:
+            single = {}
+            p3.live.packed(net,[samples[i]],regional128=single)
+            np.testing.assert_allclose(single[i],collected[i],atol=1e-6)
+        cases = [dict(patient=i,frames=r['nframes'],traces=[dict(frame=0),dict(frame=t)])
+                 for i,(r,t) in enumerate(zip(samples,[127,15,128,92]))]
+        data = SimpleNamespace(cases=cases,labels=[60.]*4)
+        with patch.object(rc,'target',side_effect=[collected[0],collected[3]]):
+            receipt = rc.validation_receipt(collected,data,self.h.chord.stats)
+        self.assertEqual((receipt['ef128'],receipt['valid']),(3,2))
+        self.assertEqual(receipt['term_pp']['mae'],0)

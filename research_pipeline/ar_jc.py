@@ -86,7 +86,7 @@ class Stream:
         return out
 
     @torch.no_grad()
-    def push(self,desc,*,state=None):
+    def push(self,desc,*,state=None,regional=None):
         if (hasattr(self.head,'rquery') or hasattr(self.head,'chord')) and (
                 state is None or self.mode!='projected' or self.balanced):
             raise ValueError('This head requires current state and projected full mass')
@@ -110,7 +110,9 @@ class Stream:
                 z = native if individual else native.repeat_interleave(2,dim=1)
                 self.d.append(latest)
             if hasattr(self.head,'chord'):
-                y,self.h,_ = self.head.chord.read(self.head,z,self.pos,state,self.h)
+                y,self.h,md = self.head.chord.read(self.head,z,self.pos,state,self.h)
+                if regional is not None:
+                    regional.append(md.detach().cpu())
                 return y
             if hasattr(self.head,'rquery'):
                 y,self.h = self.head.rquery.read(self.head,z,self.pos,state,self.h)

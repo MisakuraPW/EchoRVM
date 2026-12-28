@@ -92,3 +92,29 @@ def auxiliary(head,reader,samples,pairs,diagnostics=None):
     loss = F.smooth_l1_loss((v-y)/sd,torch.zeros_like(v),reduction='none').mean(-1).sum(-1)
     per_read = v.new_tensor(1/np.bincount(ids)[ids])
     return (loss*per_read).sum()/len(samples)
+
+
+def validation_receipt(predictions,data,stats):
+    """Score already-complete validation predictions, never used to select a checkpoint."""
+    rows = []
+    cohort = 0
+    for c,label in zip(data.cases,data.labels,strict=True):
+        if c['frames']<128 or label is None:
+            continue
+        pred = predictions[c['patient']]
+        cohort += 1
+        ts = c['traces']
+        if len(ts)==2 and max(t['frame'] for t in ts)<128:
+            truth = target(ts)
+            if truth is not None:
+                rows.append((pred,truth))
+    p,y = map(np.stack,zip(*rows))
+    mu = stats[0].detach().cpu().numpy()
+    def metric(x):
+        return np.abs(x-y).mean((0,2)).tolist()
+    def interaction(center):
+        a,b = [100*((v[:,0]-center)*v[:,1]).sum(1) for v in (p,y)]
+        return dict(pred_std=float(a.std()),truth_std=float(b.std()),mae=float(np.abs(a-b).mean()),
+                    r=float(np.corrcoef(a,b)[0,1]) if min(a.std(),b.std())>0 else None)
+    return dict(ef128=cohort,valid=len(p),mae_md=metric(p),train_mean_mae_md=metric(mu),
+                term_pp=interaction(0),centered_pp=interaction(mu[0]))

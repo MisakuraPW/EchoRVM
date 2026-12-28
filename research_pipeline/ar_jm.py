@@ -140,7 +140,7 @@ class Live:
 
 
 @torch.no_grad()
-def packed(model,samples,extra=None,*,alt_head=None):
+def packed(model,samples,extra=None,*,alt_head=None,regional128=None):
     """Match JF batching exactly; EF cohort can shrink independently of segmentation."""
     stream = Live(model)
     order = sorted(range(len(samples)),key=lambda i:-len(samples[i]['video']))
@@ -175,7 +175,14 @@ def packed(model,samples,extra=None,*,alt_head=None):
                         r.h = type(r.h)(r.h.mean[ix],r.h.mass[ix])
                 current = hasattr(r.head,'rquery') or hasattr(r.head,'chord')
                 state = stream.state[[live.index(i) for i in complete]] if current else None
-                value = r.push(subset,state=state)
+                if start==112 and regional128 is not None and r is stream.reader:
+                    collected = []
+                    value = r.push(subset,state=state,regional=collected)
+                    md, = collected
+                    for i,v in zip(complete,md,strict=True):
+                        regional128[samples[i]['patient']] = v.numpy()
+                else:
+                    value = r.push(subset,state=state)
                 if value is not None:
                     for i,pred in zip(complete,value,strict=True):
                         results[i].append(pred)

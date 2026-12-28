@@ -182,10 +182,12 @@ def evaluate(models,data,dest,anchor,split,smoke,arm):
     if split=='test':
         assert not smoke and read(dest/'TEST_LOCK.json')['val']==file_hash(dest/'val.json')
     rows = {k:[] for k in models}
+    regional = {} if arm=='RChord' and split=='val' and not smoke else None
     for i in range(0,len(data),8):
         batch = [data[j] for j in range(i,min(i+8,len(data)))]
         for k,net in models.items():
-            rows[k].extend(p3.js.rows_for(batch,*p3.live.packed(net,batch)))
+            result = p3.live.packed(net,batch,regional128=regional if k=='JAlign' else None)
+            rows[k].extend(p3.js.rows_for(batch,*result))
         if i%128==0:
             print(split,i,len(data))
     out = ref.names(report.summarize(rows,data,anchor,dest,split,True),arm)
@@ -196,6 +198,9 @@ def evaluate(models,data,dest,anchor,split,smoke,arm):
             assert out['metrics']['T6'][k]==old['metrics']['T6'][k]
         if split=='val':
             out['replay'] = ref.replay(dest,rows,data,arm)
+            if regional is not None:
+                out['regional128'] = p3.ar_rchord.validation_receipt(
+                    regional,data,models['JAlign'].ef.chord.stats)
     write_json(dest/(split+'.json'),out)
 
 
