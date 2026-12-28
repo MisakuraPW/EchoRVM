@@ -13,6 +13,13 @@ class FrameTest(unittest.TestCase):
         torch.manual_seed(42)
         torch.set_num_threads(2)
 
+    def test_arm_labels(self):
+        raw = dict(all=dict(S0=1,S1=2,global_S0=3,global_S1=4),empty_JR=0)
+        for key in ('U4','FScale'):
+            named = run_frame_echo.names(raw,key)
+            self.assertEqual(named['all'],{'P3':1,key:2,'global_P3':3,'global_'+key:4})
+            self.assertEqual(named['empty_P3'],0)
+
     def test_echo(self):
         gray = torch.rand(6,3,112,112)
         margin = torch.randn(6,112,112)*5

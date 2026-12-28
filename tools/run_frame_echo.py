@@ -16,6 +16,13 @@ ROOT = base.ROOT.with_name('outputs_frame_echo')
 ARMS = dict(U4=ar_u4.Warp,FScale=fs.EchoScale)
 
 
+def names(values,arm):
+    if not isinstance(values,dict):
+        return values
+    return {k.replace('JR','P3').replace('S0','P3').replace('S1',arm):names(v,arm)
+            for k,v in values.items()}
+
+
 def load_exit(net,arm,path,sha):
     if file_hash(path)!=sha:
         raise ValueError('Changed exit')
@@ -86,7 +93,7 @@ def evaluate(net,heads,data,anchor,dest,split,locks):
                     rec = old.pop((base.report.jm.opaque(r['patient']),64+16*j))
                     assert float(rec['P3'])==value and float(rec['target'])==float(r['target'])
         assert not old
-    result = dict(metrics=stats,coverage=data.stats(),arms={})
+    result = dict(metrics={('P3' if k=='JR' else k):v for k,v in stats.items()},coverage=data.stats(),arms={})
     decisions = {}
     for arm in heads:
         a,b = [[r for r in obs[k] if r['view']=='ef'] for k in ('JR',arm)]
@@ -94,17 +101,17 @@ def evaluate(net,heads,data,anchor,dest,split,locks):
                    for x,y in zip(a,b,strict=True))
         frames,paired = jf.paired(*([r for r in obs[k] if r['view']=='seg'] for k in ('JR',arm)))
         distances = surface.surface_stats(frames,dist,arm)
-        result['arms'][arm] = dict(seg=paired,surface_px112=distances,identical_ef=sum(len(r['readings']) for r in a))
+        result['arms'][arm] = names(dict(seg=paired,surface_px112=distances,
+                                         identical_ef=sum(len(r['readings']) for r in a)),arm)
         if split=='val':
             assert abs(locks[arm]['dice']-stats[arm]['dice_mean'])<=1e-5
-            csv_rows(dest/arm/'val_seg.csv',[{k.replace('JR','P3').replace('S0','P3').replace('S1',arm):v
-                                              for k,v in row.items()} for row in frames])
+            csv_rows(dest/arm/'val_seg.csv',[names(row,arm) for row in frames])
             compare = dict(previous,metrics=dict(previous['metrics'],P3=stats[arm]))
             decisions[arm] = dict(vs_P3=prior.candidate(paired),vs_T6=base.gate(compare))
         print(arm,split,paired['all'])
     if split=='val':
         lock_selection(dest/'decision.json',decisions)
-    write_json(dest/(split+'.json'),prior.rename(result))
+    write_json(dest/(split+'.json'),result)
 
 
 def run(args):
