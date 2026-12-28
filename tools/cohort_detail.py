@@ -131,6 +131,10 @@ def extract(net,name,rows,archive,smoke,split):
                             assert np.array_equal(truth[times.index(t['frame0'])],truth224[t['target_row0']])
                 keep = np.flatnonzero(truth.any((1,2)))
                 count['empty_after_fit'] += len(times)-len(keep)
+                count['native_frames'] += len(times)
+                count['valid224_frames'] += len(keep)
+                if split!='train':
+                    keep = np.arange(len(times))
                 if len(keep):
                     coarse = z[[planes[k] for k in keep]]
                     group.append((torch.as_tensor(image[[times[k] for k in keep]],device='cuda').float(),
@@ -221,6 +225,7 @@ def loss(net,batch):
 def score(net,groups,native_space=False):
     totals,patients,parts = [],[],collections.defaultdict(list)
     pad = np.zeros(5,np.int64)
+    frames = 0
     for group in groups:
         values = []
         for x,z,y,fit,masks in group:
@@ -231,6 +236,12 @@ def score(net,groups,native_space=False):
                 out = F.interpolate(out[:,:,i:i+h,j:j+w],size=masks[0].shape,
                                     mode='bilinear',align_corners=False)
                 y = torch.as_tensor(np.stack(masks),device=x.device)
+            else:
+                valid = y.any((1,2)).bool()
+                if not valid.any():
+                    continue
+                out,y = out[valid],y[valid]
+            frames += len(y)
             pred = out.argmax(1)
             if not native_space:
                 border = torch.ones_like(y,dtype=torch.bool)
@@ -245,10 +256,11 @@ def score(net,groups,native_space=False):
                         d = 2*m[k,k]/(m[k].sum()+m[:,k].sum())
                         parts[k].append(d)
                         values.append(d)
-        patients.append(np.mean(values))
+        if values:
+            patients.append(np.mean(values))
     m = np.sum(totals,axis=0)
     classes = {str(k):float(np.mean(v)) for k,v in parts.items()}
-    return dict(dice=float(np.mean(patients)),classes=classes,macro=float(np.mean(list(classes.values()))),
+    return dict(frames=frames,cases=len(patients),dice=float(np.mean(patients)),classes=classes,macro=float(np.mean(list(classes.values()))),
                 confusion=m.tolist(),padding=None if native_space else pad[:c].tolist())
 
 

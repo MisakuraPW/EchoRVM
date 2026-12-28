@@ -142,33 +142,41 @@ def summarize(arr,coverage):
     return result
 
 
+def record_predictions(scores,coeff):
+    predictions,coverage = [],[]
+    for items in scores.values():
+        direct = torch.stack([p for p,_,_,_ in items]).mean().item()
+        truth = float(np.mean([y for _,y,_,_ in items]))
+        views = {view:measurement for _,_,view,measurement in items}
+        assert len(views)==len(items)
+        ok = all(views.get(v) is not None for v in ('A2CH','A4CH'))
+        geometry = direct
+        if ok:
+            raw = proxy([views[k] for k in ('A2CH','A4CH')])
+            geometry = raw*coeff['slope']+coeff['intercept']
+        coverage.append(ok)
+        predictions.append([truth,direct,geometry,(direct+geometry)/2])
+    return np.array(predictions),coverage
+
+
 def evaluate(net,layer,rows,index,coeff):
     records,covered = [],[]
+    per_record = []
     for case in core.cases(NAME,rows):
-        measurements = collections.defaultdict(list)
         scores = collections.defaultdict(list)
         for r in case:
             info = index[r['key']]
             r['pixels'] = core.video(r)
             pred,measurement = cine(net,layer,r,info)
-            if measurement is not None:
-                measurements[info['view']].append(measurement)
             for cycle,y in r['ef']:
-                scores[cycle].append((pred,y))
+                scores[cycle].append((pred,y,info['view'],measurement))
         if not scores:
             continue
-        direct = [torch.stack([p for p,y in v]).mean().item() for v in scores.values()]
-        truth = [float(np.mean([y for p,y in v])) for v in scores.values()]
-        ok = all(measurements[k] for k in ('A2CH','A4CH'))
-        if ok:
-            raw = proxy([np.median(measurements[k],axis=0) for k in ('A2CH','A4CH')])
-            geometry = raw*coeff['slope']+coeff['intercept']
-        else:
-            geometry = None
-        covered.append(ok)
-        records.append(np.array([[y,p,geometry,(p+geometry)/2] if ok else [y,p,p,p]
-                                 for y,p in zip(truth,direct)]))
-    return summarize(records,covered)
+        estimates,flags = record_predictions(scores,coeff)
+        records.append(estimates)
+        covered.append(all(flags))
+        per_record.extend(flags)
+    return dict(summarize(records,covered),records=len(per_record),covered_records=sum(per_record))
 
 
 def run(args):

@@ -1,9 +1,19 @@
 import unittest
 import numpy as np
-from tools.gems_biplane import beats,proxy,summarize
+import torch
+from tools.gems_biplane import beats,proxy,summarize,record_predictions
 
 
 class TestGeometry(unittest.TestCase):
+    def test_no_borrowing(self):
+        def item(view,v):
+            return torch.tensor(44.),50.,view,np.array([[1.,1.],[v,1.]])
+        out,ok = record_predictions({1:[item('A2CH',.5),item('A4CH',.5)],
+                                     2:[item('A4CH',.9)],3:[item('A2CH',.7)]},
+                                    dict(slope=1,intercept=0))
+        self.assertEqual(ok,[True,False,False])
+        np.testing.assert_allclose(out[:,2],[75,44,44])
+
     def test_beats(self):
         self.assertIsNone(beats([[1,1,1]]*3,60))
         self.assertIsNone(beats([[1,1,1]]*90,60))
