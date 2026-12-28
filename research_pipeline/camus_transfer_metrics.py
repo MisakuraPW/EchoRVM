@@ -141,18 +141,9 @@ class LockedTestPairs:
         return result
 
 
-@torch.inference_mode()
-def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_fit=None, quality=False,
-             test_pairs=None):
+@torch.no_grad()
+def frozen_predictions(net,data,micro):
     net.eval()
-    if quality and not native:
-        raise ValueError('Quality analysis requires original image coordinates')
-    if test_pairs is not None and (not quality or not isinstance(test_pairs, LockedTestPairs)
-                                   or any(p.parent.name != 'testing' for p in data.paths)):
-        raise ValueError('TEST pairs require a formal native quality replay')
-    if validation_rows is not None and (not native or any(
-            p.parent.name != 'validation' for p in data.paths)):
-        raise ValueError('Only native VAL replay supports case-level comparisons')
     n = len(data.paths)
     estimates = torch.empty(n, device=data.labels.device)
     scale = 2 if data.detail else 1
@@ -173,6 +164,25 @@ def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_
         outputs[ids] = logits.view(-1, 2, 4, side, side)
     if not torch.isfinite(outputs).all():
         raise RuntimeError('Nonfinite segmentation logits')
+    return estimates,outputs
+
+
+@torch.inference_mode()
+def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_fit=None, quality=False,
+             test_pairs=None, frozen=None, corrected=None):
+    net.eval()
+    if quality and not native:
+        raise ValueError('Quality analysis requires original image coordinates')
+    if test_pairs is not None and (not quality or not isinstance(test_pairs, LockedTestPairs)
+                                   or any(p.parent.name != 'testing' for p in data.paths)):
+        raise ValueError('TEST pairs require a formal native quality replay')
+    if validation_rows is not None and (not native or any(
+            p.parent.name != 'validation' for p in data.paths)):
+        raise ValueError('Only native VAL replay supports case-level comparisons')
+    n = len(data.paths)
+    scale = 2 if data.detail else 1
+    side = data.side*scale
+    estimates,outputs = frozen_predictions(net,data,micro) if frozen is None else frozen
     labels = data.labels.cpu().numpy()[::2]
     pred = estimates.cpu().numpy().reshape(-1, 2)
     per_view = pred
@@ -205,6 +215,11 @@ def evaluate(net, data, micro, *, native=False, validation_rows=None, reference_
         for key, use in [('both_good_or_medium', ~poor), ('any_poor', poor)]:
             if use.any():
                 ef[key] = regression(labels[use], estimate[use])
+    # Geometry and every EF result above must use the original locked logits.
+    if corrected is not None:
+        if corrected.shape!=outputs.shape or not torch.isfinite(corrected).all() or reference_fit is not None:
+            raise ValueError('Invalid segmentation-only exit')
+        outputs = corrected
     if side == 112:
         hard = outputs.argmax(2).cpu().numpy()
         target = data.masks.cpu().numpy()

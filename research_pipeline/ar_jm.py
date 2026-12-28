@@ -120,7 +120,8 @@ class Live:
             desc,self.anchor,_ = self.model.ef.field(out['features'],self.anchor)
             return masks,desc
         if extra is not None:
-            masks = torch.stack([masks,extra.dense(x,logits).reshape_as(masks)>0],2)
+            exits = extra if isinstance(extra,tuple) else (extra,)
+            masks = torch.stack([masks]+[m.dense(x,logits).reshape_as(masks)>0 for m in exits],2)
         return masks,out['frame_outputs'][:,::2].mean(2)
 
     @torch.no_grad()

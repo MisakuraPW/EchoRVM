@@ -91,7 +91,7 @@ def extract(net,sets,name,*,with_pair=False):
 
 
 def optimizer(model):
-    return torch.optim.AdamW(model.parameters(),lr=.001,weight_decay=.01)
+    return torch.optim.AdamW(model.parameters(),lr=getattr(model,'lr',.001),weight_decay=.01)
 
 
 def tune(model,train):
