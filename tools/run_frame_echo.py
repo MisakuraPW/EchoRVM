@@ -107,7 +107,9 @@ def evaluate(net,heads,data,anchor,dest,split,locks):
             assert abs(locks[arm]['dice']-stats[arm]['dice_mean'])<=1e-5
             csv_rows(dest/arm/'val_seg.csv',[names(row,arm) for row in frames])
             compare = dict(previous,metrics=dict(previous['metrics'],P3=stats[arm]))
-            decisions[arm] = dict(vs_P3=prior.candidate(paired),vs_T6=base.gate(compare))
+            gate = base.gate(compare)
+            gate['eligible'] = bool(gate['eligible'])
+            decisions[arm] = dict(vs_P3=bool(prior.candidate(paired)),vs_T6=gate)
         print(arm,split,paired['all'])
     if split=='val':
         lock_selection(dest/'decision.json',decisions)
@@ -142,7 +144,18 @@ def run(args):
                      jf.jf.__file__,live.__file__,surface.__file__,base.__file__)],
                 lr=dict(U4=.001,FScale=.0003),loss='foreground Dice + .1 weighted BCE',
                 selection='max VAL patient Dice, earliest; +.05 pp, global/ED/ES >=-.02 vs P3')
-            lock_selection(dest/'protocol.json',protocol)
+            # Only the pre-serialization-fix run may resume from already locked exits.
+            original = 'f78aad1a969f413d78ccf6067bb344c9e3f54b42df989116d54b97595979fd7e'
+            if (not smoke and (dest/'selection.json').is_file()
+                    and read(dest/'protocol.json')['code'][0]==original):
+                previous = dict(protocol,code=[original,*protocol['code'][1:]])
+                lock_selection(dest/'protocol.json',previous)
+                lock_selection(dest/'evaluation_code.json',dict(training=original,
+                    evaluation=protocol['code'][0],selection=file_hash(dest/'selection.json'),
+                    change='convert decision booleans to JSON-native bool'))
+                files.append('evaluation_code.json')
+            else:
+                lock_selection(dest/'protocol.json',protocol)
             if not (dest/'selection.json').exists():
                 lock_selection(dest/'selection.json',train(net,cfg,dest,ckpt,protocol))
             locks = read(dest/'selection.json')
