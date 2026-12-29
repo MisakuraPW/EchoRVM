@@ -18,6 +18,23 @@ NAME = 'GEMS_LV'
 PARENT = '25858cf2ae0c78630eeeb0837a8665c3317c6f43e626975cd662783152ea544c'
 
 
+def eligible(val):
+    e,d = val['ema'],val['parent']
+    gain = d['ef_mae_pp']['mean']-e['ef_mae_pp']['mean']
+    dice = e['dice']['mean']-d['dice']['mean']
+    return (gain>=.20 and dice>=-.001) or (dice>=.0015 and gain>=-.20)
+
+
+def stable_source(root,prior):
+    read = lambda k:json.loads((root/'result'/(k+'.json')).read_text())
+    lock,plan = read('VAL_LOCK'),read('plan')
+    assert not plan['smoke'] and plan['parent']==prior and prior['finetuning']['sha']==PARENT
+    assert digest(plan)==lock['identity']
+    assert core.file_hash(root/'result/val.json')==lock['val']
+    assert eligible(read('val'))
+    return dict(identity=lock['identity'],finetuning=lock,original=prior),root/'ckpt/best.pt'
+
+
 def batches(rows,epoch):
     ordered = random.Random(42+epoch).sample(rows,len(rows))
     n = math.ceil(len(rows)/16)

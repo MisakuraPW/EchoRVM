@@ -4,6 +4,18 @@ from tools.gems_stable import batches,update,rate
 
 
 class Stable(unittest.TestCase):
+    def test_migration_gate(self):
+        from tools.gems_stable import eligible
+        def entry(ef,dice):
+            return dict(ef_mae_pp=dict(mean=ef),dice=dict(mean=dice))
+        def gate(ef,dice):
+            return eligible(dict(parent=entry(4.62545,.9078),ema=entry(ef,dice)))
+        self.assertTrue(gate(4.3,.907))
+        self.assertTrue(gate(4.7,.911))
+        self.assertFalse(gate(4.3,.905))
+        self.assertFalse(gate(4.9,.92))
+        self.assertFalse(gate(4.6,.908))
+
     def test_batch(self):
         a = list(batches(range(162),51))
         self.assertEqual([len(t) for t in a],[15]*8+[14]*3)

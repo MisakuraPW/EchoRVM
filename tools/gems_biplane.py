@@ -191,10 +191,14 @@ def run(args):
     assert original['split']['cache_sha256']==core.file_hash(data.PRIVATE/'DONE.json')
     assert all(original['split'][k]==v for k,v in data.summary(splits).items())
     index = {r['key']:r for r in data.lines(data.PRIVATE/'index.jsonl')}
+    weights = src/'ckpt/ft_selected.pt'
+    if args.stable:
+        from tools import gems_stable
+        parent,weights = gems_stable.stable_source(args.stable,parent)
     best = parent['finetuning']
     base,_,_ = core.load_final_model(core.ZERO,{},42)
     net = core.heads(base.cuda(),NAME)
-    net.load_state_dict(load(src/'ckpt/ft_selected.pt',best['sha'],parent['identity'],best['epoch']))
+    net.load_state_dict(load(weights,best['sha'],parent['identity'],best['epoch']))
     net.eval().requires_grad_(False)
     smoke = args.mode=='smoke'
     root = args.dest/'smoke' if smoke else args.dest
@@ -223,8 +227,13 @@ def run(args):
             decision = read(root/'VAL_LOCK.json')
             assert decision['val']==core.file_hash(root/'val.json') and decision['identity']==digest(plan)
         result = evaluate(net,layer,splits[split],index,coeff)
-        baseline = (read(src/('result/ft_%04d.json'%best['epoch']))['val'] if split=='val'
-                    else read(src/'result/DONE.json')['TEST'])
+        if args.stable:
+            baseline = read(args.stable/'result'/(split+'.json'))
+            if split=='val':
+                baseline = baseline['ema']
+        else:
+            baseline = (read(src/('result/ft_%04d.json'%best['epoch']))['val'] if split=='val'
+                        else read(src/'result/DONE.json')['TEST'])
         assert abs(result['direct']['mae']-baseline['ef_mae_pp']['mean'])<1e-4
         core.save(root/(split+'.json'),result)
         if split=='val':
@@ -239,4 +248,5 @@ if __name__=='__main__':
     for field in ('source','detail','private','dest'):
         cli.add_argument(field,type=Path)
     cli.add_argument('mode',choices=['smoke','run'])
+    cli.add_argument('--stable',type=Path)
     run(cli.parse_args())

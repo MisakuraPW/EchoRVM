@@ -430,8 +430,13 @@ def run(args):
     assert all(parent['split'][s]==v for s,v in data.summary(splits).items())
     net,_,_ = core.load_final_model(core.ZERO,{},42)
     net = core.heads(net,name)
+    weights = source/'ckpt/ft_selected.pt'
+    if args.stable:
+        from tools import gems_stable
+        assert name=='GEMS_LV' and not args.semantic
+        locked,weights = gems_stable.stable_source(args.stable,locked)
     best = locked['finetuning']
-    net.load_state_dict(load(source/'ckpt/ft_selected.pt',best['sha'],locked['identity'],best['epoch']))
+    net.load_state_dict(load(weights,best['sha'],locked['identity'],best['epoch']))
     net.eval().requires_grad_(False)
     torch.manual_seed(42)
     if args.semantic:
@@ -452,6 +457,8 @@ def run(args):
                     selection='highest complete patient Dice at 224; first tie; AdamW batch8 warm3 .001 cosine .00001 max60 patience10')
     if args.field:
         plan.update(field=core.file_hash(native_field.__file__),box=[36,44,144,144])
+    if args.stable:
+        plan.update(stable_code=core.file_hash(gems_stable.__file__))
     bind(result/'plan.json',plan)
     if (result/'DONE.json').exists():
         return
@@ -487,4 +494,5 @@ if __name__=='__main__':
     parser.add_argument('--private',type=Path)
     parser.add_argument('--semantic',action='store_true')
     parser.add_argument('--field',action='store_true')
+    parser.add_argument('--stable',type=Path)
     run(parser.parse_args())
