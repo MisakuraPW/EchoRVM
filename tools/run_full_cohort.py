@@ -262,7 +262,7 @@ def evaluate(model,data):
     return result
 
 
-def train(model,data,val,root,smoke,identity,*,cardiac_ce=False,pah_weight=None):
+def train(model,data,val,root,smoke,identity,*,cardiac_ce=False,pah_weight=None,on_val=None):
     ssl = val is None
     stage = 'ssl' if ssl else 'ft'
     epochs = 1 if smoke else (400 if ssl else 50)
@@ -326,6 +326,9 @@ def train(model,data,val,root,smoke,identity,*,cardiac_ce=False,pah_weight=None)
         state = dict(model=model.state_dict(),epoch=epoch,identity=identity,chosen=chosen,score=score)
         if chosen==epoch and (not ssl or epoch==epochs):
             save(best,state)
+        if on_val is not None:
+            assert not ssl and not smoke
+            on_val(root,state,report)
         save(root/'result'/f'{stage}_{epoch:04d}.json',report)
         # Bound file-disk traffic on small cohorts; restart at most four SSL epochs back.
         if not ssl or epoch%5==0 or epoch==epochs:

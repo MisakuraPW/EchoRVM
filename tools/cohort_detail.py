@@ -480,7 +480,10 @@ def run(args):
         if getattr(args,'equal_source',None):
             from tools.unified_cr import source as ssl_source
             assert not args.field and not args.temporal and not args.unified
-            assert parent['arm']=='C-Equal' and parent['cardiac_ce']
+            assert parent['arm'] in ('C-Equal','C-Deploy') and parent['cardiac_ce']
+            if parent['arm']=='C-Deploy':
+                assert not train_check and parent['selection']['enabled']
+                assert best['epoch']==parent['selection']['window']['epoch']
             assert locked['pretraining']==parent['unified']==ssl_source(args.equal_source)
             assert train_check or 'TEST' in read(source/'result/DONE.json')
         elif getattr(args,'unified',None):
