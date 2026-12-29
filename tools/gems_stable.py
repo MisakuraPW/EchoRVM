@@ -25,10 +25,12 @@ def eligible(val):
     return (gain>=.20 and dice>=-.001) or (dice>=.0015 and gain>=-.20)
 
 
-def stable_source(root,prior,unified=None):
+def stable_source(root,prior,unified=None,*,train_check=False):
     read = lambda k:json.loads((root/'result'/(k+'.json')).read_text())
     lock,plan = read('VAL_LOCK'),read('plan')
-    assert not plan['smoke'] and plan['parent']==prior
+    assert plan['smoke']==train_check and plan['parent']==prior
+    if train_check:
+        assert unified and plan['contrast']['arm']=='G-Contrast'
     if unified:
         from tools.unified_cr import check
         assert prior==check(unified,unified/'base'/NAME)
@@ -63,7 +65,7 @@ def rate(step,total):
     return 1e-6 + 4.5e-6*(1+math.cos(math.pi*step/(total-1)))
 
 
-def epoch_step(model,ema,train,opt,epoch):
+def epoch_step(model,ema,train,opt,epoch,ef_aux=None):
     model.train()
     torch.manual_seed(42+50+epoch)
     groups = list(batches(train,epoch+50))
@@ -74,7 +76,7 @@ def epoch_step(model,ema,train,opt,epoch):
         opt.zero_grad(set_to_none=True)
         for case in group:
             with torch.autocast('cuda',dtype=torch.bfloat16):
-                loss = core.example(model,case,50+epoch,None)
+                loss = core.example(model,case,50+epoch,None,ef_aux=ef_aux)
             if loss is None:
                 raise ValueError('Unsupervised case in joint continuation')
             (loss/len(group)).backward()
@@ -113,6 +115,10 @@ def run(args):
     protocol = dict(parent=parent,code=[core.file_hash(p) for p in (__file__,core.__file__,data.__file__)],
                     smoke=smoke,seed=42,data_start=51,ema_half_life=13,patience=9,epochs=30,
                     selection='minimum unchanged VAL joint loss, EMA only')
+    contrast = getattr(args,'contrast',None)
+    if contrast is not None:
+        assert args.unified
+        protocol['contrast'] = contrast.protocol
     bind(result/'plan.json',protocol)
     if (result/'DONE.json').exists():
         return
@@ -158,7 +164,7 @@ def run(args):
         while len(history)<(1 if smoke else 30) and len(history)-chosen<9:
             epoch = len(history)+1
             start = time.monotonic()
-            entry = epoch_step(model,ema,train,opt,epoch)
+            entry = epoch_step(model,ema,train,opt,epoch,contrast)
             measurement = core.evaluate(ema,val)
             score = measurement['joint_loss']['mean']
             if score<best_value:
@@ -178,6 +184,9 @@ def run(args):
     if not smoke:
         core.save(result/'test.json',core.evaluate(ema,get('test')))
     files = ['plan','history','val','VAL_LOCK']+([] if smoke else ['test'])
+    if contrast is not None and not smoke:
+        core.save(result/'panel.json',contrast.panel(ema,splits['train']))
+        files.append('panel')
     core.save(result/'DONE.json',{k:core.file_hash(result/(k+'.json')) for k in files})
 
 

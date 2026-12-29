@@ -194,7 +194,8 @@ def run(args):
     weights = src/'ckpt/ft_selected.pt'
     if args.stable:
         from tools import gems_stable
-        parent,weights = gems_stable.stable_source(args.stable,parent,getattr(args,'unified',None))
+        parent,weights = gems_stable.stable_source(args.stable,parent,getattr(args,'unified',None),
+            train_check=args.mode=='smoke' and getattr(args,'contrast_check',False))
     best = parent['finetuning']
     base,_,_ = core.load_final_model(core.ZERO,{},42)
     net = core.heads(base.cuda(),NAME)

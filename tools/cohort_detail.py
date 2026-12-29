@@ -467,7 +467,8 @@ def run(args):
     if args.stable:
         from tools import gems_stable
         assert name=='GEMS_LV' and not args.semantic
-        locked,weights = gems_stable.stable_source(args.stable,locked,getattr(args,'unified',None))
+        locked,weights = gems_stable.stable_source(args.stable,locked,getattr(args,'unified',None),
+            train_check=smoke and getattr(args,'contrast_check',False))
     best = locked['finetuning']
     net.load_state_dict(load(weights,best['sha'],locked['identity'],best['epoch']))
     net.eval().requires_grad_(False)

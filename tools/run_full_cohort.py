@@ -173,13 +173,19 @@ def supervised_seg_loss(logits, labels, dice, valid, cardiac_ce=False):
     return loss
 
 
-def example(model,case,epoch,stats,cardiac_ce=False,*,pah_weight=None):
+def example(model,case,epoch,stats,cardiac_ce=False,*,pah_weight=None,ef_aux=None):
     ef,diag = collections.defaultdict(list),collections.defaultdict(list)
+    if ef_aux is not None:
+        assert epoch>0 and stats is None
+        by_cine = collections.defaultdict(dict)
     losses,seg,hard = [],[],[]
     for r in case:
         z,e,p,y = trajectory(model,r,epoch)
         for key,val in r['ef']:
             ef[key].append((e,val))
+            if ef_aux is not None:
+                assert r['key'] not in by_cine[key]
+                by_cine[key][r['key']] = e
         for key,val in r['cls'].items():
             diag[key].append((model[key](z).float().squeeze(),val))
         if p is None:
@@ -205,11 +211,14 @@ def example(model,case,epoch,stats,cardiac_ce=False,*,pah_weight=None):
         stats['dice'].append(float(np.mean(hard)))
     if ef:
         errors = []
-        for views in ef.values():
+        for cycle,views in ef.items():
             pred = torch.stack([a for a,_ in views]).mean()
             target = float(np.mean([b for _,b in views]))
             assert 0<=target<=100
-            errors.append((pred-target).abs())
+            err = (pred-target).abs()
+            if ef_aux is not None:
+                err = ef_aux(err,cycle,by_cine[cycle])
+            errors.append(err)
         mae = torch.stack(errors).mean()
         losses.append(mae/4)
         if stats is not None:
