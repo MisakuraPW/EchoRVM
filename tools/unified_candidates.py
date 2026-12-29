@@ -216,20 +216,36 @@ def seal(name, p, origin):
     return summary['sha']
 
 
-def run():
+def continuation(complete, origin):
+    global DEST, SNAPS
+    old = DEST
+    assert sha(old/'queue.json') == '593c7bf285316207665ffc033e5f0a727ebd22433e3f29d9fd70c8445a7804e0'
+    assert read(old/'queue.json')['v1'] == complete
+    assert not any((old/n).exists() for n in ('G-Contrast', 'MI-LPFT'))
+    assert sha(old/'receipts/C-Equal.json') == '5fffa2898b4df66249979e2958af583c4ec946b1904e7fa007329296d7bac7e7'
+    assert sha(old/'receipts/C-Equal.tgz') == '38c429ae0393a26bd6107fcf93d20ffd3b2a4296ae9372f6dc7eb376b0aaeebf'
+    parent = seal('C-Equal',old/'C-Equal/formal',origin)
+    DEST = FS/'unified_followup_63e0485'
+    SNAPS = {'G-Contrast': ('g_contrast_63e0485','gems_contrast',
+                            '13fc3a182723ddea7980608bef0608fc7d487daf7554161c312c1b85ca86f2e1'),
+             'MI-LPFT': SNAPS['MI-LPFT']}
+    return {'C-Equal': parent}
+
+
+def run(after_card=False):
     import fcntl
     # Use the same host mutex as v1, including in child processes if launcher exits.
     with LOCK.open('rb') as handle:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         complete, origin = baseline()
         idle()
+        results = continuation(complete, origin) if after_card else {}
         snapshots()
         assert not DEST.is_symlink() and DEST.resolve() == FS.resolve()/DEST.name
         DEST.mkdir(exist_ok=True)
         bind(DEST/'queue.json',dict(code=sha(Path(__file__)),v1=complete,
              order=list(SNAPS),archives={n:a[2] for n,a in SNAPS.items()}))
         env = dict(os.environ, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1')
-        results = {}
         for name in SNAPS:
             job = DEST/name
             formal = job/'formal'
@@ -255,11 +271,11 @@ if __name__ == '__main__':
     if not __debug__:
         raise SystemExit('Python assertions required')
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=['preflight','run'])
+    parser.add_argument('action',choices=['preflight','run','after-card'])
     args = parser.parse_args()
     os.umask(0o077)
     if args.action == 'preflight':
         snapshots()
         print('CPU only; v1 complete marker:',(V1/'COMPLETE.json').is_file())
     else:
-        run()
+        run(args.action == 'after-card')
