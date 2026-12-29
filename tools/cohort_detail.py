@@ -450,9 +450,10 @@ def run(args):
         folder.mkdir(parents=True,exist_ok=True)
     source = args.source/name
     read = lambda p:json.loads(p.read_text())
-    locked = read(source/'result/VAL_LOCK.json')
+    train_check = smoke and bool(getattr(args,'equal_source',None))
+    locked = read(source/'result'/('TRAIN_CHECK.json' if train_check else 'VAL_LOCK.json'))
     parent = read(source/'result/plan.json')
-    assert not parent['smoke'] and digest(parent)==locked['identity']
+    assert parent['smoke']==train_check and digest(parent)==locked['identity']
     archive = None
     if name=='GEMS_LV':
         data.PRIVATE = args.private/'cache/GEMS_LV'
@@ -475,7 +476,13 @@ def run(args):
         from research_pipeline import spatial_exit
         from tools.run_cardiac_ce import OLD
         assert name=='CardiacNet'
-        if getattr(args,'unified',None):
+        if getattr(args,'equal_source',None):
+            from tools.unified_cr import source as ssl_source
+            assert not args.field and not args.temporal and not args.unified
+            assert parent['arm']=='C-Equal' and parent['cardiac_ce']
+            assert locked['pretraining']==parent['unified']==ssl_source(args.equal_source)
+            assert train_check or 'TEST' in read(source/'result/DONE.json')
+        elif getattr(args,'unified',None):
             from tools.unified_cr import check
             assert locked==check(args.unified,source) and parent['cardiac_ce']
         else:

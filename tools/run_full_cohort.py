@@ -173,7 +173,7 @@ def supervised_seg_loss(logits, labels, dice, valid, cardiac_ce=False):
     return loss
 
 
-def example(model,case,epoch,stats,cardiac_ce=False):
+def example(model,case,epoch,stats,cardiac_ce=False,*,pah_weight=None):
     ef,diag = collections.defaultdict(list),collections.defaultdict(list)
     losses,seg,hard = [],[],[]
     for r in case:
@@ -214,13 +214,20 @@ def example(model,case,epoch,stats,cardiac_ce=False):
         losses.append(mae/4)
         if stats is not None:
             stats['ef_mae_pp'].append(mae.item())
+    pah_index = None
     for key,views in diag.items():
         assert len(set(b for _,b in views))==1
         a = torch.stack([a for a,_ in views]).mean()
         b = views[0][1]
+        if key=='PAH':
+            pah_index = len(losses)
         losses.append(F.binary_cross_entropy_with_logits(a,a.new_tensor(float(b)))/.693)
         if stats is not None:
             stats[key].append((b,a.item()))
+    if pah_weight is not None and pah_index is not None:
+        assert epoch>0 and cardiac_ce and stats is None and 0<pah_weight<=1
+        # The outer mean retains 1/k for every other available task.
+        losses[pah_index] = losses[pah_index]*(pah_weight*len(losses))
     return torch.stack(losses).mean() if losses else None
 
 
@@ -246,7 +253,7 @@ def evaluate(model,data):
     return result
 
 
-def train(model,data,val,root,smoke,identity,*,cardiac_ce=False):
+def train(model,data,val,root,smoke,identity,*,cardiac_ce=False,pah_weight=None):
     ssl = val is None
     stage = 'ssl' if ssl else 'ft'
     epochs = 1 if smoke else (400 if ssl else 50)
@@ -283,7 +290,8 @@ def train(model,data,val,root,smoke,identity,*,cardiac_ce=False):
             for i in range(0,len(group),micro):
                 block = group[i:i+micro]
                 with torch.autocast('cuda',dtype=torch.bfloat16):
-                    loss = ssl_loss(model,block,epoch) if ssl else example(model,block[0],epoch,None,cardiac_ce)
+                    loss = ssl_loss(model,block,epoch) if ssl else example(
+                        model,block[0],epoch,None,cardiac_ce,pah_weight=pah_weight)
                 if loss is None:
                     continue
                 (loss*len(block)/len(group)).backward()
