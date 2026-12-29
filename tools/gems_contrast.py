@@ -177,4 +177,5 @@ if __name__ == '__main__':
     for arg in ('unified', 'private', 'dest'):
         parser.add_argument(arg, type=Path)
     parser.add_argument('mode', choices=('smoke','run'))
-    run(**vars(parser.parse_args()))
+    args = parser.parse_args()
+    run(args.unified, args.private, args.dest, args.mode)

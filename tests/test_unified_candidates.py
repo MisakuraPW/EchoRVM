@@ -6,6 +6,20 @@ from tools import unified_candidates as q
 
 
 class ManualCandidates(unittest.TestCase):
+    def test_cli_reaches_input_checks(self):
+        import runpy
+        import sys
+        from tools import unified_cr as cr
+
+        for name, guard, expected in [('G-Contrast', 'private_cache', q.PRIVATE),
+                                      ('MI-LPFT', 'source', q.V1)]:
+            for mode in ('smoke', 'run'):
+                argv = q.command(name, mode)[1][2:]
+                with patch.object(sys, 'argv', argv), patch.object(cr, guard, side_effect=StopIteration) as check:
+                    with self.assertRaises(StopIteration):
+                        runpy.run_path(argv[0], run_name='__main__')
+                    check.assert_called_once_with(expected)
+
     def test_exact_order(self):
         self.assertEqual(list(q.SNAPS),['C-Equal','G-Contrast','MI-LPFT'])
         for name, code, entry in zip(q.SNAPS,['9ce7be1','80a10cb','2f4845d'],
