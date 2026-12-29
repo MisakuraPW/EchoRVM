@@ -73,4 +73,9 @@ def jitter(gray,z,mask,scale,dx,dy):
     y = transform(mask[:,None].float(),'nearest')[:,0].to(mask.dtype)
     if not y.flatten(1).any(1).all():
         return gray,z,mask
-    return transform(gray[:,None],'bilinear')[:,0],transform(z,'bilinear'),y
+    if gray.ndim==4:
+        missing = gray[:,:,:1,:1]<0
+        image = transform(gray,'bilinear').masked_fill(missing,-1)
+    else:
+        image = transform(gray[:,None],'bilinear')[:,0]
+    return image,transform(z,'bilinear'),y

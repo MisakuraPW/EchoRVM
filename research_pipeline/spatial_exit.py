@@ -15,21 +15,52 @@ def registered(tokens,small,large):
     return F.grid_sample(z,grid,align_corners=False,padding_mode='border')
 
 
+def appearance(gray):
+    if gray.ndim==3:
+        x = gray[:,None]
+        return torch.cat([x,x-F.avg_pool2d(x,7,1,3,count_include_pad=False)],1)
+    x,past = gray[:,:1],gray[:,1:]
+    valid = past[:,:,:1,:1]>=0
+    n = valid.sum(1,keepdim=True)
+    mean = past.masked_fill(~valid,0).sum(1,keepdim=True)/n.clamp_min(1)
+    delta = torch.where(n>0,x-mean,0.)
+    center = (mean*n+x)/(n+1)
+    ss = (past-center).square().masked_fill(~valid,0).sum(1,keepdim=True)
+    std = ((ss+(x-center).square())/(n+1)).sqrt()
+    return torch.cat([appearance(x[:,0]),delta,std],1)
+
+
+def past_indices(times):
+    return [[t-j for j in range(4)] for t in times]
+
+
+def gather(gray,times):
+    ids = torch.as_tensor(past_indices(times),device=gray.device)
+    return gray[ids.clamp_min(0)].masked_fill((ids<0)[...,None,None],-1.)
+
+
 class SpatialExit(nn.Module):
     semantic = True
 
-    def __init__(self,classes):
+    def __init__(self,classes,temporal=False):
         super().__init__()
+        self.temporal = temporal
         self.project = nn.Sequential(nn.Conv2d(384,48,1,bias=False),nn.GroupNorm(8,48),nn.SiLU())
         self.down = nn.ModuleList([nn.Sequential(nn.PixelUnshuffle(2),block(8,12)),
                                    block(12,20,2),block(20,28,2),block(28,32,2)])
         self.combine = nn.Sequential(block(80,48),block(48,48))
         self.up = nn.ModuleList([block(76,32),block(52,24),block(36,16)])
         self.output = nn.Sequential(block(16,16),nn.Conv2d(16,4*classes,1),nn.PixelShuffle(2))
+        if temporal:
+            old = self.down[0][1][0]
+            new = nn.Conv2d(16,12,3,padding=1,bias=False)
+            with torch.no_grad():
+                new.weight.zero_()
+                new.weight[:,:8].copy_(old.weight)
+            self.down[0][1][0] = new
 
     def forward(self,gray,semantic):
-        x = gray[:,None]
-        z = torch.cat([x,x-F.avg_pool2d(x,7,1,3,count_include_pad=False)],1)
+        z = appearance(gray)
         skips = []
         for layer in self.down:
             z = layer(z)

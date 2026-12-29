@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from research_pipeline import native_field
+from research_pipeline import native_field,spatial_exit
 from research_pipeline.frame_scale import Scale
 from tools import full_cohorts as data, run_full_cohort as core
 from tools.run_cardiac_ce import bind, digest, load
@@ -96,7 +96,7 @@ def target(y,fit):
 
 
 @torch.no_grad()
-def extract(net,name,rows,archive,smoke,split,semantic=False,field=False):
+def extract(net,name,rows,archive,smoke,split,semantic=False,field=False,temporal=False):
     root = data.CACHE/name if name=='CardiacNet' else data.PRIVATE
     count = collections.Counter()
     groups = []
@@ -132,6 +132,8 @@ def extract(net,name,rows,archive,smoke,split,semantic=False,field=False):
             assert image.shape==(len(r['pixels']),224,224)
             if field and (masks or smoke or split!='train'):
                 indices = sorted(masks) if split=='train' and not smoke else range(len(image))
+                if temporal and split=='train' and not smoke:
+                    indices = sorted({i for ids in spatial_exit.past_indices(indices) for i in ids if i>=0})
                 start = time.perf_counter()
                 image = native_field.read(data.ROOT/name/record['source'],record,fit,image,indices)
                 count['source_seconds'] += time.perf_counter()-start
@@ -169,7 +171,14 @@ def extract(net,name,rows,archive,smoke,split,semantic=False,field=False):
                     keep = np.arange(len(times))
                 if len(keep):
                     coarse = z[[planes[k] for k in keep]]
-                    item = (torch.as_tensor(np.stack([image[times[k]] for k in keep]),device='cuda').float(),
+                    indices = [times[k] for k in keep]
+                    if temporal:
+                        missing = np.full((224,224),-1,np.float16)
+                        frames = np.stack([[image[t] if t>=0 else missing for t in row]
+                                           for row in spatial_exit.past_indices(indices)])
+                    else:
+                        frames = np.stack([image[t] for t in indices])
+                    item = (torch.as_tensor(frames,device='cuda').float(),
                             align(coarse,r['fit'],fit),torch.as_tensor(truth[keep],device='cuda'),
                             fit,native_for_scoring(masks,times,keep,split,smoke))
                     if semantic:
@@ -230,6 +239,12 @@ def replay(net,exit_layer,cases):
                 gray = torch.tensor(r['gray'][i:i+n],device='cuda',dtype=torch.float32)
                 torch.cuda.synchronize()
                 start = time.perf_counter()
+                if getattr(exit_layer,'temporal',False):
+                    if i==0:
+                        tail = gray[:0]
+                    buffer = torch.cat([tail,gray])
+                    gray = spatial_exit.gather(buffer,range(len(tail),len(buffer)))
+                    tail = buffer[-3:].clone()
                 if semantic:
                     from research_pipeline.spatial_exit import registered
                     box = r['detail_fit']
@@ -264,7 +279,8 @@ def loss(net,batch):
                 if getattr(net,'field',False):
                     x,z,y = native_field.jitter(x,z,extra[3],random.uniform(.96,1.04),
                                                 random.uniform(-.04,.04),random.uniform(-.04,.04))
-                x = (x*random.uniform(.9,1.1)+random.uniform(-.025,.025)).clamp(0,1)
+                missing = x[...,:1,:1]<0
+                x = (x*random.uniform(.9,1.1)+random.uniform(-.025,.025)).clamp(0,1).masked_fill(missing,-1.)
             # One horizontal reflection for the whole video and both resolutions.
             if random.random()<.5:
                 x,z,y = [v.flip(-1) for v in (x,z,y)]
@@ -407,8 +423,24 @@ def report(net,exit_layer,bundle):
     return answer
 
 
+def temporal_gate(new,old):
+    a,b = [m['complete_native']['detail'] for m in (new,old)]
+    return (new['complete224']['detail']['dice']>=old['complete224']['detail']['dice']+.002
+            and a['dice']>=b['dice']
+            and all(a['classes'][k]>=b['classes'][k]-.005 for k in ('1','2','3','4')))
+
+
 def run(args):
     assert not args.field or args.semantic
+    if args.temporal:
+        assert args.semantic and not args.field
+        p = args.temporal/'shape'
+        choice = json.loads((p/'plan.json').read_text())
+        prior = json.loads((p/'VAL_LOCK.json').read_text())
+        assert not choice['smoke'] and prior['identity']==digest(choice)
+        args.field = choice['field']
+        ref = args.temporal/('field' if args.field else 'semantic')/args.name/'result/val.json'
+        assert core.file_hash(ref)==choice['local' if args.field else 'plain']['val']
     torch.manual_seed(42)
     cv2.setNumThreads(1)
     name,smoke = args.name,args.mode=='smoke'
@@ -443,7 +475,7 @@ def run(args):
         from research_pipeline import spatial_exit
         from tools.run_cardiac_ce import OLD
         assert name=='CardiacNet' and best['sha']==OLD and best['epoch']==19
-        layer = spatial_exit.SpatialExit(core.CLASSES[name]).cuda()
+        layer = spatial_exit.SpatialExit(core.CLASSES[name],bool(args.temporal)).cuda()
         layer.field = args.field
     else:
         layer = Detail(core.CLASSES[name]).cuda()
@@ -457,12 +489,16 @@ def run(args):
                     selection='highest complete patient Dice at 224; first tie; AdamW batch8 warm3 .001 cosine .00001 max60 patience10')
     if args.field:
         plan.update(field=core.file_hash(native_field.__file__),box=[36,44,144,144])
+    if args.temporal:
+        assert choice['parent']==locked
+        plan.update(temporal=3,source_choice=choice['local' if args.field else 'plain'],
+                    gray_state_bytes=3*224*224*4)
     if args.stable:
         plan.update(stable_code=core.file_hash(gems_stable.__file__))
     bind(result/'plan.json',plan)
     if (result/'DONE.json').exists():
         return
-    get = lambda split:extract(net,name,splits[split],archive,smoke,split,args.semantic,args.field)
+    get = lambda split:extract(net,name,splits[split],archive,smoke,split,args.semantic,args.field,bool(args.temporal))
     lock = result/'VAL_LOCK.json'
     if not lock.exists():
         train = get('train')
@@ -473,6 +509,9 @@ def run(args):
         assert abs(detail.get('complete224',detail['grid224'])['detail']['dice']-chosen['dice'])<1e-7
         core.save(result/'training_counts.json',train[1])
         core.save(result/'val.json',detail)
+        if args.temporal and not smoke:
+            original = json.loads(ref.read_text())
+            chosen['keep'] = temporal_gate(detail,original)
         bind(lock,dict(chosen,val=core.file_hash(result/'val.json')))
         del train,val
     choice = read(lock)
@@ -494,5 +533,6 @@ if __name__=='__main__':
     parser.add_argument('--private',type=Path)
     parser.add_argument('--semantic',action='store_true')
     parser.add_argument('--field',action='store_true')
+    parser.add_argument('--temporal',type=Path)
     parser.add_argument('--stable',type=Path)
     run(parser.parse_args())

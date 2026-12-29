@@ -6,6 +6,30 @@ from tools.cohort_detail import Detail,align,loss,unique,score,complete
 
 
 class DetailTest(unittest.TestCase):
+    def test_cross_clip_temporal_input(self):
+        from research_pipeline.spatial_exit import SpatialExit,appearance,gather
+        torch.set_num_threads(1)
+        frames = torch.rand(19,224,224)
+        batch = gather(frames,[0,1,15,16,18])
+        torch.testing.assert_close(gather(frames[13:],[3,5]),batch[-2:])
+        a = appearance(batch)
+        self.assertEqual(a[0,2:].abs().max(),0)
+        torch.testing.assert_close(a[3,2],frames[16]-frames[13:16].mean(0))
+        torch.testing.assert_close(a[1,3],frames[:2].std(0,unbiased=False))
+        torch.manual_seed(42)
+        base = SpatialExit(5)
+        torch.manual_seed(42)
+        head = SpatialExit(5,True)
+        features = torch.randn(5,384,14,14)
+        z = head(batch,features)
+        torch.testing.assert_close(z,base(batch[:,0],features),atol=1e-5,rtol=1e-4)
+        z.square().mean().backward()
+        self.assertGreater(head.down[0][1][0].weight.grad[:,8:].norm().item(),0)
+        with torch.no_grad():
+            head.down[0][1][0].weight[:,8:].normal_(std=.01)
+            torch.testing.assert_close(head(gather(frames[13:],[3,5]),features[-2:]),
+                                       head(batch,features)[-2:],atol=1e-5,rtol=1e-4)
+
     def test_semantic_schedule(self):
         from tools.cohort_detail import spatial_rate
         rates = [spatial_rate(i) for i in range(1,61)]
