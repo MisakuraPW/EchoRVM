@@ -37,7 +37,7 @@ def summarize(t):
 
 
 @torch.no_grad()
-def video(net,layer,r,field):
+def video(net,layer,r,field,reader=None):
     r = dict(r,pixels=core.video(r))
     record = r['records'][r['key']]
     meta = record['outputs']['224']
@@ -57,12 +57,19 @@ def video(net,layer,r,field):
         clip = core.pad(core.frames(r,t,len(gray)))
         out = bb.stream_clip(clip[None].expand(-1,-1,bb.in_chans,-1,-1),state)
         state = out['final_state']
-        desc.append(out['frame_outputs'].mean(2)[:,:len(gray)])
+        frames = out['frame_outputs'].mean(2)[:,:len(gray)]
         grid = registered(out['features'][0],r['fit'],box)
         z = layer(gray,grid.repeat_interleave(2,0)[:len(gray)])
         if field:
             z = native_field.restore(z)
-        stats.append(measure(z[:,:,i:i+h,j:j+w].softmax(1)[:,1:]))
+        prob = z[:,:,i:i+h,j:j+w].softmax(1)[:,1:]
+        if reader is not None:
+            reader.push(net,frames,prob.mean((-1,-2)),t+len(gray)==len(image))
+        else:
+            desc.append(frames)
+            stats.append(measure(prob))
+    if reader is not None:
+        return reader.reports
     g = torch.cat(desc,1).mean(1)
     x = summarize(torch.cat(stats))
     assert len(torch.cat(stats))==len(image) and torch.isfinite(x).all()
