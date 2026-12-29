@@ -14,6 +14,17 @@ class Fake(nn.Module):
 
 
 class TestHeads(unittest.TestCase):
+    def test_mi_eval(self):
+        from unittest.mock import patch
+        from tools.cohort_classification import mi_eval
+        torch.set_num_threads(1)
+        net = Motion(Fake())
+        cases = [[dict(cls=dict(NSTEMI=i),id=j) for j in (2,0)] for i in (0,1)]
+        with patch('tools.cohort_classification.core.frames',return_value=torch.randn(16,1,3,3)):
+            out = mi_eval(net,cases)
+        self.assertEqual(set(out),{'all','2CH','PLAX'})
+        self.assertEqual(out['all']['n'],2)
+
     def test_audit_only_after_prediction(self):
         from tools.cohort_classification import acquisition_audit,Region
         base = {k:nn.Linear(384,1) for k in ('PAH','ASD')}

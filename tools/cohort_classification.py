@@ -1,5 +1,6 @@
 """C-Region and MV-Motion: separate tasks and locked sources, common case-level metrics."""
 import argparse
+import collections
 import csv
 import json
 import math
