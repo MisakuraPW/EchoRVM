@@ -50,11 +50,16 @@ def pad(x):
     return torch.cat([x,x[-1:].expand((-len(x))%16,-1,-1,-1)])
 
 
-def short_loss(net,x,seed):
+def short_loss(net,x,seed,record_ids=None):
     # Repeat-last only for model shape. Remove invalid pixels even in odd tubelets.
     b = len(x)
     v = torch.stack([pad(a) for a in x]).expand(-1,-1,net.in_chans,-1,-1)
-    order = torch.rand(b,196,device=v.device,generator=torch.Generator(device=v.device).manual_seed(seed)).argsort(1)
+    if record_ids is None:
+        order = torch.rand(b,196,device=v.device,generator=torch.Generator(device=v.device).manual_seed(seed)).argsort(1)
+    else:
+        assert len(record_ids)==b
+        order = torch.stack([torch.rand(196,device=v.device,generator=torch.Generator(
+            device=v.device).manual_seed(seed+i*1009)) for i in record_ids]).argsort(1)
     mask = net.reconstruction_mask(b,v.device,0,order)
     encoded,_ = net.encode_current(v,mask,None)
     pred = net._decode(encoded,mask,None).float()

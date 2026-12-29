@@ -25,13 +25,17 @@ def eligible(val):
     return (gain>=.20 and dice>=-.001) or (dice>=.0015 and gain>=-.20)
 
 
-def stable_source(root,prior):
+def stable_source(root,prior,unified=None):
     read = lambda k:json.loads((root/'result'/(k+'.json')).read_text())
     lock,plan = read('VAL_LOCK'),read('plan')
-    assert not plan['smoke'] and plan['parent']==prior and prior['finetuning']['sha']==PARENT
+    assert not plan['smoke'] and plan['parent']==prior
+    if unified:
+        from tools.unified_cr import check
+        assert prior==check(unified,unified/'base'/NAME)
+    else:
+        assert prior['finetuning']['sha']==PARENT and eligible(read('val'))
     assert digest(plan)==lock['identity']
     assert core.file_hash(root/'result/val.json')==lock['val']
-    assert eligible(read('val'))
     return dict(identity=lock['identity'],finetuning=lock,original=prior),root/'ckpt/best.pt'
 
 
@@ -96,7 +100,13 @@ def run(args):
     read = lambda p:json.loads(p.read_text())
     plan = read(source/'result/plan.json')
     parent = read(source/'result/VAL_LOCK.json')
-    assert parent['identity']==digest(plan) and parent['finetuning']['sha']==PARENT
+    assert parent['identity']==digest(plan)
+    selected = parent['finetuning']
+    if getattr(args,'unified',None):
+        from tools.unified_cr import check
+        assert parent==check(args.unified,source)
+    else:
+        assert selected['sha']==PARENT and selected['epoch']==49
     splits = data.cohorts(NAME)
     assert plan['split']['cache_sha256']==core.file_hash(data.PRIVATE/'DONE.json')
     assert all(plan['split'][k]==v for k,v in data.summary(splits).items())
@@ -109,7 +119,7 @@ def run(args):
     identity = digest(protocol)
     net,_,_ = core.load_final_model(core.ZERO,{},42)
     model = core.heads(net.cuda(),NAME)
-    model.load_state_dict(load(source/'ckpt/ft_selected.pt',PARENT,parent['identity'],49))
+    model.load_state_dict(load(source/'ckpt/ft_selected.pt',selected['sha'],parent['identity'],selected['epoch']))
     ema = copy.deepcopy(model).eval().requires_grad_(False)
     opt = torch.optim.AdamW(model.parameters(),lr=1e-5,weight_decay=.01)
 
@@ -130,7 +140,7 @@ def run(args):
         val = train if smoke else get('val')
         if not smoke:
             anchor = core.evaluate(ema,val)
-            prior = read(source/'result/ft_0049.json')['val']
+            prior = read(source/('result/ft_%04d.json'%selected['epoch']))['val']
             for k in ('dice','ef_mae_pp','joint_loss'):
                 assert abs(anchor[k]['mean']-prior[k]['mean'])<1e-5
         else:
@@ -174,6 +184,7 @@ def run(args):
 if __name__=='__main__':
     os.umask(0o077)
     p = argparse.ArgumentParser()
+    p.add_argument('--unified',type=Path)
     for name in ('source','private','dest'):
         p.add_argument(name,type=Path)
     p.add_argument('mode',choices=['smoke','run'])

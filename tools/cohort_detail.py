@@ -466,7 +466,7 @@ def run(args):
     if args.stable:
         from tools import gems_stable
         assert name=='GEMS_LV' and not args.semantic
-        locked,weights = gems_stable.stable_source(args.stable,locked)
+        locked,weights = gems_stable.stable_source(args.stable,locked,getattr(args,'unified',None))
     best = locked['finetuning']
     net.load_state_dict(load(weights,best['sha'],locked['identity'],best['epoch']))
     net.eval().requires_grad_(False)
@@ -474,7 +474,12 @@ def run(args):
     if args.semantic:
         from research_pipeline import spatial_exit
         from tools.run_cardiac_ce import OLD
-        assert name=='CardiacNet' and best['sha']==OLD and best['epoch']==19
+        assert name=='CardiacNet'
+        if getattr(args,'unified',None):
+            from tools.unified_cr import check
+            assert locked==check(args.unified,source) and parent['cardiac_ce']
+        else:
+            assert best['sha']==OLD and best['epoch']==19
         layer = spatial_exit.SpatialExit(core.CLASSES[name],bool(args.temporal)).cuda()
         layer.field = args.field
     else:
@@ -535,4 +540,5 @@ if __name__=='__main__':
     parser.add_argument('--field',action='store_true')
     parser.add_argument('--temporal',type=Path)
     parser.add_argument('--stable',type=Path)
+    parser.add_argument('--unified',type=Path)
     run(parser.parse_args())

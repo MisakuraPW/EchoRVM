@@ -30,7 +30,7 @@ def split_keys(keys):
             for i,g in enumerate(groups)}
 
 
-def cohorts(name):
+def cohorts(name,*,images_only=False):
     rows = []
     if name=='CAMUS':
         root = FS/name
@@ -61,13 +61,13 @@ def cohorts(name):
     elif name=='CardiacNet':
         root = CACHE/name
         records = {r['key']:r for r in lines(root/'index_ready.jsonl')}
-        links = {r['split_group']:r for r in lines(root/'grouping/task_links.jsonl')}
+        links = {} if images_only else {r['split_group']:r for r in lines(root/'grouping/task_links.jsonl')}
         for g in lines(root/'grouping/content.jsonl'):
             if g['frames']<2 or g['hold_for_review']:
                 continue
             r = records[g['representative']]
-            link = links[g['split_group']]
-            assert not link['conflict_tasks']
+            link = None if images_only else links[g['split_group']]
+            assert images_only or not link['conflict_tasks']
             rows.append(dict(group=g['split_group'],key=r['key'],fit=r['outputs']['112']['fit_yxhw'],
                              path=root/r['outputs']['112']['rel'],links=link,records=records))
     else:
