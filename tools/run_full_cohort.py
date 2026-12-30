@@ -262,7 +262,7 @@ def evaluate(model,data):
     return result
 
 
-def train(model,data,val,root,smoke,identity,*,cardiac_ce=False,pah_weight=None,on_val=None):
+def train(model,data,val,root,smoke,identity,*,cardiac_ce=False,pah_weight=None,on_val=None,anchor=None):
     ssl = val is None
     stage = 'ssl' if ssl else 'ft'
     epochs = 1 if smoke else (400 if ssl else 50)
@@ -278,6 +278,8 @@ def train(model,data,val,root,smoke,identity,*,cardiac_ce=False,pah_weight=None,
         model.load_state_dict(old['model'])
         opt.load_state_dict(old['optimizer'])
         start,score,chosen = old['epoch'],old['score'],old['chosen']
+        if anchor is not None:
+            anchor.restore(old['anchor'],start)
         del old
     rows = list(enumerate(data)) if ssl else data
     for epoch in range(start+1,epochs+1):
@@ -309,11 +311,15 @@ def train(model,data,val,root,smoke,identity,*,cardiac_ce=False,pah_weight=None,
             norm = torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
             if norm>0:
                 opt.step()
+                if anchor is not None:
+                    anchor.pull()
             if j==0:
                 print(stage,epoch,'first update',float(norm),'peak',torch.cuda.max_memory_allocated())
                 assert norm>0
         assert count>0
         report = dict(epoch=epoch,train=total/count,n=count,lr=opt.param_groups[0]['lr'])
+        if anchor is not None:
+            report['anchor'] = anchor.report(epoch)
         if ssl:
             chosen,score = epoch,report['train']
         else:
@@ -332,7 +338,10 @@ def train(model,data,val,root,smoke,identity,*,cardiac_ce=False,pah_weight=None,
         save(root/'result'/f'{stage}_{epoch:04d}.json',report)
         # Bound file-disk traffic on small cohorts; restart at most four SSL epochs back.
         if not ssl or epoch%5==0 or epoch==epochs:
-            save(path,dict(state,optimizer=opt.state_dict()))
+            resume = dict(state,optimizer=opt.state_dict())
+            if anchor is not None:
+                resume['anchor'] = report['anchor']
+            save(path,resume)
     state = torch.load(best,map_location='cpu',weights_only=False)
     assert state['epoch']==chosen and state['identity']==identity
     model.load_state_dict(state['model'])

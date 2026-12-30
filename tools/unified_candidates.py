@@ -160,7 +160,7 @@ def exit_lock(d, key, parent, n):
 
 
 def verify(name, p, origin):
-    if name == 'MI-LPFT':
+    if name in ('MI-LPFT','MI-Anchor'):
         ft(p/'result', origin, 74)
         assert read(p/'result/plan.json')['baseline_lock'] == sha(V1/BASE[MI]/'VAL_LOCK.json')
     elif name == 'C-Equal':
@@ -187,9 +187,9 @@ def verify(name, p, origin):
 
 
 
-def seal(name, p, origin):
+def seal(name, p, origin, *, destination=None):
     verify(name, p, origin)
-    dest = DEST/'receipts'
+    dest = (destination or DEST)/'receipts'
     dest.mkdir(exist_ok=True)
     # Only aggregate protocol, epoch and evaluation reports emitted by pinned scripts.
     allowed = re.compile(r'(?:plan|protocol|VAL_LOCK|DONE|val|test|ft_[0-9]{4}|training_counts|'

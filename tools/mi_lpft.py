@@ -94,7 +94,7 @@ def baseline(u, stamp, summary):
     return metrics(report['val']), core.file_hash(d/'VAL_LOCK.json')
 
 
-def run(u, dest, smoke):
+def run(u, dest, smoke, *, anchor_cls=None):
     assert __debug__ and not dest.resolve().is_relative_to(u.resolve())
     stamp = source(u)
     assert core.file_hash(core.ZERO) == core.SHA
@@ -112,6 +112,9 @@ def run(u, dest, smoke):
                 selection='min VAL joint_loss, earliest', baseline_lock=ref,
                 code=[core.file_hash(p) for p in (__file__, core.__file__, data.__file__)])
     bind(d/'plan.json', plan)
+    if anchor_cls is not None:
+        plan.update(arm='MI-Anchor', train_only=anchor_cls.protocol())
+        plan['code'].append(core.file_hash(sys.modules[anchor_cls.__module__].__file__))
     identity = digest(plan)
     if (d/'DONE.json').exists():
         assert read(d/'DONE.json')['identity'] == identity
@@ -136,12 +139,14 @@ def run(u, dest, smoke):
     torch.manual_seed(42)
     model = core.heads(net, NAME)
     train = groups('train')
-    if not (c/'ft_resume.pt').exists():
+    # Always capture the public weights before core.train restores a resume.
+    anchor = anchor_cls(model['backbone'],len(train)) if anchor_cls is not None else None
+    if anchor is None and not (c/'ft_resume.pt').exists():
         report = initialize(model, train)
         core.save(d/'initialization.json', report)
         print('initialization', report, flush=True)
     val = train if smoke else groups('val')
-    best = core.train(model, train, val, root, smoke, identity)
+    best = core.train(model, train, val, root, smoke, identity, **({} if anchor is None else dict(anchor=anchor)))
     evidence = dict(identity=identity, pretraining=stamp, finetuning=best)
     if not smoke:
         rows = [read(path) for path in sorted(d.glob('ft_*.json'))]
@@ -150,6 +155,8 @@ def run(u, dest, smoke):
         fresh = metrics(selected['val'])
         assert fresh['n'] == prior['n'] == 68
         evidence.update(val=fresh, baseline_val=prior, candidate=qualifies(fresh, prior))
+        if anchor is not None:
+            evidence['candidate'] = anchor.qualifies(fresh,prior)
         bind(d/'VAL_LOCK.json', evidence)
         model.load_state_dict(load(c/'ft_selected.pt', best['sha'], identity, best['epoch']))
         evidence['TEST'] = metrics(core.evaluate(model, groups('test')))
