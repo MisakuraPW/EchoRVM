@@ -239,7 +239,12 @@ def check(u,base):
     lock = read(base/'result/VAL_LOCK.json')
     plan = read(base/'result/plan.json')
     assert plan['name']==base.name and not plan['smoke'] and lock['identity']==digest(plan)
-    assert plan['unified']==lock['pretraining']==source(u)
+    if plan.get('arm') == 'G-Adapt':
+        from tools.gems_adapt import adapted_source
+        assert base.name == 'GEMS_LV'
+        assert plan['adapted'] == lock['pretraining'] == adapted_source(u)
+    else:
+        assert plan['unified']==lock['pretraining']==source(u)
     assert 'TEST' in read(base/'result/DONE.json')
     return lock
 
@@ -254,11 +259,18 @@ def private_cache(private):
         assert core.file_hash(p if p.is_file() else cache/'targets'/k)==v
 
 
-def ft(u,name,private,smoke):
+def ft(u,name,private,smoke,*,adapted=False):
     root = u/('smoke' if smoke else 'base')/name
     d = root/'result'
     for p in (d,root/'ckpt'):p.mkdir(parents=True,exist_ok=True)
-    stamp = source(u)
+    if adapted:
+        from tools.gems_adapt import adapted_source
+        assert name == 'GEMS_LV'
+        stamp = adapted_source(u)
+        weights = u/'adapt/ckpt/epoch_0080.pt'
+    else:
+        stamp = source(u)
+        weights = u/'ssl/ckpt/epoch_0400.pt'
     if name=='GEMS_LV':private_cache(private)
     splits = data.cohorts(name)
     summary = data.summary(splits)
@@ -270,6 +282,8 @@ def ft(u,name,private,smoke):
     ce = name=='CardiacNet'
     plan = dict(unified=stamp,name=name,split=summary,smoke=smoke,cardiac_ce=ce,
                 select='min joint_loss',code=core.file_hash(__file__))
+    if adapted:
+        plan.update(arm='G-Adapt', adapted=plan.pop('unified'))
     bind(d/'plan.json',plan)
     if (d/'DONE.json').exists():return
     def groups(s):
@@ -281,7 +295,7 @@ def ft(u,name,private,smoke):
         for r in rows:r['pixels'] = data.video(r)
         return core.cases(name,rows)
     net,_,_ = core.load_final_model(core.ZERO,{},42)
-    net.load_state_dict(load(u/'ssl/ckpt/epoch_0400.pt',stamp['sha'],stamp['identity'],400))
+    net.load_state_dict(load(weights,stamp['sha'],stamp['identity'],stamp['epoch']))
     torch.manual_seed(42)
     model = core.heads(net,name)
     train = groups('train')
