@@ -111,10 +111,10 @@ def run(u, dest, smoke, *, anchor_cls=None):
                 seed=42, train_only='case mean, center, RMS row norm, L2 C=1, intercept',
                 selection='min VAL joint_loss, earliest', baseline_lock=ref,
                 code=[core.file_hash(p) for p in (__file__, core.__file__, data.__file__)])
-    bind(d/'plan.json', plan)
     if anchor_cls is not None:
         plan.update(arm='MI-Anchor', train_only=anchor_cls.protocol())
         plan['code'].append(core.file_hash(sys.modules[anchor_cls.__module__].__file__))
+    bind(d/'plan.json', plan)
     identity = digest(plan)
     if (d/'DONE.json').exists():
         assert read(d/'DONE.json')['identity'] == identity

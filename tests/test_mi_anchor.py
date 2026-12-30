@@ -25,6 +25,49 @@ def loss(model,*args,**kwargs):
 
 
 class TestAnchor(unittest.TestCase):
+    def test_smoke_disk_identity_and_resume(self):
+        mi=a.mi
+        splits={s:[dict(key=str(i),group=str(i),cls={mi.TASK:i%2}) for i in range(n)]
+                for s,n in zip(mi.data.SPLITS,(579,68,74))}
+        def cases(_,rows):
+            self.assertIs(rows,splits['train'])
+            return [[r] for r in rows]
+        with tempfile.TemporaryDirectory() as tmp,warnings.catch_warnings(),patch('builtins.print'), \
+             patch.multiple(mi,source=lambda _:dict(sha='fake',identity='fixture'),load=lambda *args:{}), \
+             patch.object(mi,'initialize',return_value={}) as init, \
+             patch.multiple(mi.data,cohorts=lambda _:splits,video=lambda r:None), \
+             patch.multiple(mi.core,load_final_model=lambda *args:(nn.Identity(),None,None),
+                            file_hash=lambda _:mi.core.SHA,heads=lambda *args:network(),
+                            cases=cases,example=loss,evaluate=lambda *args:dict(joint_loss=dict(mean=1))), \
+             patch.object(torch.cuda,'max_memory_allocated',return_value=0):
+            warnings.simplefilter('ignore')
+            root=Path(tmp)/'source'
+            (root/'ssl/result').mkdir(parents=True)
+            mi.core.save(root/'ssl/result/plan.json',dict(split={
+                mi.NAME:mi.digest([r['key'] for r in splits['train']])}))
+            for arm,cls in [('MI-Anchor',a.Anchor),('MI-LPFT',None)]:
+                dest=Path(tmp)/arm
+                d=dest/'smoke/result'
+                mi.run(root,dest,True,anchor_cls=cls)
+                plan=mi.read(d/'plan.json')
+                self.assertEqual(plan['arm'],arm)
+                self.assertEqual(len(plan['code']),4 if cls else 3)
+                self.assertEqual(plan['train_only'],cls.protocol() if cls else
+                                 'case mean, center, RMS row norm, L2 C=1, intercept')
+                done=(d/'DONE.json').read_bytes()
+                state=torch.load(dest/'smoke/ckpt/ft_resume.pt',map_location='cpu',weights_only=False)
+                self.assertEqual(state['identity'],mi.digest(plan))
+                self.assertEqual(mi.read(d/'DONE.json')['identity'],state['identity'])
+                self.assertEqual('anchor' in state,bool(cls))
+                (d/'DONE.json').unlink()
+                mi.run(root,dest,True,anchor_cls=cls)
+                self.assertEqual((d/'DONE.json').read_bytes(),done)
+                with patch.object(mi.core,'train',side_effect=AssertionError):
+                    mi.run(root,dest,True,anchor_cls=cls)
+                with self.assertRaises(ValueError):
+                    mi.run(root,dest,True,anchor_cls=None if cls else a.Anchor)
+            init.assert_called_once()
+
     def test_step(self):
         model=network()
         b=model['backbone']
