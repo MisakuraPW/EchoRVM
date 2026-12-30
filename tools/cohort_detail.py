@@ -81,9 +81,9 @@ def native(r,targets):
             yield t['frame0'],(mask>0).astype(np.uint8)
 
 
-def native_for_scoring(masks,times,keep,split,smoke):
+def native_for_scoring(masks,times,keep,split,smoke,native_loss=False):
     # Smoke reuses TRAIN as the scoring split and never opens held-out masks.
-    if split=='train' and not smoke:
+    if split=='train' and not smoke and not native_loss:
         return None
     return [masks[times[k]] for k in keep]
 
@@ -96,7 +96,7 @@ def target(y,fit):
 
 
 @torch.no_grad()
-def extract(net,name,rows,archive,smoke,split,semantic=False,field=False,temporal=False):
+def extract(net,name,rows,archive,smoke,split,semantic=False,field=False,temporal=False,native_loss=False):
     root = data.CACHE/name if name=='CardiacNet' else data.PRIVATE
     count = collections.Counter()
     groups = []
@@ -180,7 +180,7 @@ def extract(net,name,rows,archive,smoke,split,semantic=False,field=False,tempora
                         frames = np.stack([image[t] for t in indices])
                     item = (torch.as_tensor(frames,device='cuda').float(),
                             align(coarse,r['fit'],fit),torch.as_tensor(truth[keep],device='cuda'),
-                            fit,native_for_scoring(masks,times,keep,split,smoke))
+                            fit,native_for_scoring(masks,times,keep,split,smoke,native_loss))
                     if semantic:
                         from research_pipeline.spatial_exit import registered
                         features, = captured
@@ -270,8 +270,24 @@ def replay(net,exit_layer,cases):
     return dict(equal_outputs=count,frames=frames,detail_ms_p50_p95=np.percentile(times,[50,95]).tolist())
 
 
+def restore_logits(out,fit,shape):
+    i,j,h,w = fit
+    return F.interpolate(out[:,:,i:i+h,j:j+w],size=shape,mode='bilinear',align_corners=False)
+
+
+def frame_loss(pred,y):
+    p = pred.softmax(1)[:,1:]
+    t = F.one_hot(y,pred.size(1)).movedim(-1,1).float()[:,1:]
+    dice = (2*(p*t).sum((2,3))+1e-5)/((p+t).sum((2,3))+1e-5)
+    valid = t.sum((2,3))>0
+    fg = 1-(dice*valid).sum(1)/valid.sum(1)
+    ce = F.cross_entropy(pred,y,reduction='none').mean((1,2))
+    return fg+.3*ce
+
+
 def loss(net,batch):
     xs,zs,ys,weights = [],[],[],[]
+    native_targets = []
     for group in batch:
         for x,z,y,*extra in group:
             if getattr(net,'semantic',False):
@@ -282,7 +298,12 @@ def loss(net,batch):
                 missing = x[...,:1,:1]<0
                 x = (x*random.uniform(.9,1.1)+random.uniform(-.025,.025)).clamp(0,1).masked_fill(missing,-1.)
             # One horizontal reflection for the whole video and both resolutions.
-            if random.random()<.5:
+            flip = random.random()<.5
+            if getattr(net,'native_loss',False):
+                fit,masks = extra[:2]
+                assert len(masks)==len(y) and all(m.dtype==np.uint8 and complete(m) for m in masks)
+                native_targets.append((fit,masks,flip))
+            if flip:
                 x,z,y = [v.flip(-1) for v in (x,z,y)]
             xs.append(x)
             zs.append(z)
@@ -290,13 +311,16 @@ def loss(net,batch):
             weights.extend([1/(len(batch)*len(group)*len(y))]*len(y))
     pred = net(torch.cat(xs),torch.cat(zs))
     y = torch.cat(ys).long()
-    p = pred.softmax(1)[:,1:]
-    t = F.one_hot(y,pred.size(1)).movedim(-1,1).float()[:,1:]
-    dice = (2*(p*t).sum((2,3))+1e-5)/((p+t).sum((2,3))+1e-5)
-    valid = t.sum((2,3))>0
-    fg = 1-(dice*valid).sum(1)/valid.sum(1)
-    ce = F.cross_entropy(pred,y,reduction='none').mean((1,2))
-    return (fg+.3*ce)@pred.new_tensor(weights)
+    values = frame_loss(pred,y)
+    if native_targets:
+        terms = []
+        for out,(fit,masks,flip) in zip(pred.split([len(v) for v in ys]),native_targets):
+            # Undo reflection before cropping: odd horizontal padding is asymmetric.
+            restored = restore_logits(out.flip(-1) if flip else out,fit,masks[0].shape)
+            labels = torch.as_tensor(np.stack(masks),device=pred.device,dtype=torch.long)
+            terms.append(frame_loss(restored,labels))
+        values = .5*(values+torch.cat(terms))
+    return values@pred.new_tensor(weights)
 
 
 @torch.no_grad()
@@ -322,8 +346,7 @@ def score(net,groups,native_space=False,complete_only=False):
                 if field:
                     out = native_field.restore(out,fit,masks[0].shape)
                 else:
-                    out = F.interpolate(out[:,:,i:i+h,j:j+w],size=masks[0].shape,
-                                        mode='bilinear',align_corners=False)
+                    out = restore_logits(out,fit,masks[0].shape)
                 y = torch.as_tensor(np.stack(masks),device=x.device)
             else:
                 if field:
@@ -450,7 +473,10 @@ def run(args):
         folder.mkdir(parents=True,exist_ok=True)
     source = args.source/name
     read = lambda p:json.loads(p.read_text())
-    train_check = smoke and bool(getattr(args,'equal_source',None))
+    native_loss = getattr(args,'native_loss',None)
+    if native_loss:
+        assert name=='CardiacNet' and args.semantic and args.equal_source and not args.field and not args.temporal
+    train_check = smoke and bool(getattr(args,'equal_source',None)) and not native_loss
     locked = read(source/'result'/('TRAIN_CHECK.json' if train_check else 'VAL_LOCK.json'))
     parent = read(source/'result/plan.json')
     assert parent['smoke']==train_check and digest(parent)==locked['identity']
@@ -485,7 +511,7 @@ def run(args):
                 assert not train_check and parent['selection']['enabled']
                 assert best['epoch']==parent['selection']['window']['epoch']
             assert locked['pretraining']==parent['unified']==ssl_source(args.equal_source)
-            assert train_check or 'TEST' in read(source/'result/DONE.json')
+            assert train_check or (native_loss and smoke) or 'TEST' in read(source/'result/DONE.json')
         elif getattr(args,'unified',None):
             from tools.unified_cr import check
             assert locked==check(args.unified,source) and parent['cardiac_ce']
@@ -493,6 +519,9 @@ def run(args):
             assert best['sha']==OLD and best['epoch']==19
         layer = spatial_exit.SpatialExit(core.CLASSES[name],bool(args.temporal)).cuda()
         layer.field = args.field
+        if native_loss:
+            assert parent['arm']=='C-Deploy' and best['epoch']==16 and best['sha']==native_loss['parent']
+            layer.native_loss = True
     else:
         layer = Detail(core.CLASSES[name]).cuda()
     plan = dict(source=locked,smoke=smoke,name=name,seed=42,
@@ -511,13 +540,19 @@ def run(args):
                     gray_state_bytes=3*224*224*4)
     if args.stable:
         plan.update(stable_code=core.file_hash(gems_stable.__file__))
+    if native_loss:
+        plan.update(native_loss=native_loss)
     bind(result/'plan.json',plan)
     if (result/'DONE.json').exists():
         return
-    get = lambda split:extract(net,name,splits[split],archive,smoke,split,args.semantic,args.field,bool(args.temporal))
+    get = lambda split:extract(net,name,splits[split],archive,smoke,split,args.semantic,args.field,bool(args.temporal),bool(native_loss))
     lock = result/'VAL_LOCK.json'
     if not lock.exists():
         train = get('train')
+        if native_loss and not smoke:
+            counts = train[1]
+            assert counts['seg_cases']==229 and counts['frames']==counts['complete_before_resize']==1143
+            assert not counts['empty_after_fit'] and not counts['conflicts']
         val = train if smoke else get('val')
         chosen = fit(layer,train[0],val[0],result,ckpt,digest(plan),smoke,name=='CardiacNet' and not smoke)
         layer.load_state_dict(load(ckpt/'best.pt',chosen['sha'],digest(plan),chosen['epoch']))
@@ -528,6 +563,11 @@ def run(args):
         if args.temporal and not smoke:
             original = json.loads(ref.read_text())
             chosen['keep'] = temporal_gate(detail,original)
+        if native_loss and not smoke:
+            from tools.cardiac_native_loss import REFERENCE, decision
+            ref = REFERENCE/'result/val.json'
+            assert core.file_hash(ref)==native_loss['val']
+            chosen['decision'] = decision(detail,read(ref))
         bind(lock,dict(chosen,val=core.file_hash(result/'val.json')))
         del train,val
     choice = read(lock)
