@@ -31,7 +31,7 @@ def shape(y,fit):
     return (area/side**2,axis/side,area/max(1,mask.sum()))
 
 
-def beats(features,fps):
+def beats(features,fps,*,accepted=None):
     # Smoothing locates extrema only. Measure each contraction on real local observations.
     x = np.asarray(features,dtype=float)
     valid = (x[:,0]>.001)&(x[:,1]>.04)&(x[:,2]>.65)
@@ -61,6 +61,8 @@ def beats(features,fps):
                 pair.append(np.median(x[near,:2],axis=0))
         if len(pair)==2 and pair[0][0]>pair[1][0]:
             cycles.append(pair)
+            if accepted is not None:
+                accepted.append((pair,smooth[a],smooth[b]))
     return np.median(cycles,axis=0) if cycles else None
 
 
@@ -93,7 +95,7 @@ def calibrate(keys,index):
 
 
 @torch.no_grad()
-def cine(net,layer,r,info):
+def cine(net,layer,r,info,*,accepted=None):
     x = core.frames(r)
     reader = core.Online(net['ef'],'all')
     meta = info['outputs']['224']
@@ -121,7 +123,7 @@ def cine(net,layer,r,info):
     assert len(trace)==len(x)
     if not values:
         values.append(net['ef'](torch.cat(desc,1).float()).squeeze()*100)
-    return torch.stack(values).mean(),beats(trace,info['fps'])
+    return torch.stack(values).mean(),beats(trace,info['fps'],accepted=accepted)
 
 
 def summarize(arr,coverage):
